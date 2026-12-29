@@ -2,6 +2,9 @@
 name = "wallslides"
 version = "0.1.0"
 edition = "2024"
+description = "Ultra-lightweight (<100 KB) zero-dependency WallpapersWide.com wallpaper changer for Windows and Linux"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/HuynhBio/WALLSLIDES"
 
 # Zero external crates policy: keep all dependency sections empty (no windows-sys, libc, winres, etc.).
 [dependencies]
