@@ -1,107 +1,111 @@
 # WallSlides
 
-An ultra-lightweight, zero-dependency, cross-platform wallpaper changer for **WallpapersWide.com** written in pure Rust — targeting **< 100 KB** native binaries without UPX compression.
+> 🌐 **Tiếng Việt** | [English](README.en.md)
 
-## Highlights
+Ứng dụng tự động thay đổi hình nền lấy nguồn từ **WallpapersWide.com**, viết hoàn toàn bằng **Rust thuần** với mục tiêu **đa nền tảng (Windows / Linux)**, **không dùng crate phụ thuộc ngoài**, **có cửa sổ điều khiển trực quan & System Tray**, và **file thực thi nhỏ hơn 100 KB** (không nén UPX).
 
-- **Tiny Binary (< 100 KB):** Measured **94.0 KB (`96,256` bytes)** on `x86_64-pc-windows-msvc` (including embedded Common Controls v6 + PerMonitorV2 manifest, WinHTTP, Win32 Control Window, Dark Mode title bar, and System Tray) — no UPX.
-- **Zero External Crates:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are completely empty. Uses raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` on Windows; dynamic `dlopen` of `libcurl.so.4` and `libgtk-3.so.0` on Linux).
-- **Zero `core::fmt` in Runtime Code:** Uses stack-allocated byte buffers (`StackBuf<N>`) and direct OS stdout/stderr writes.
-- **Single-Binary Dual-Mode Architecture:**
-  - `wallslides --daemon` — Low-RAM background scheduler (0% CPU while idle) with instant IPC wakeup and Windows System Tray (`Shell_NotifyIconW`). Never loads GTK3 on Linux.
-  - `wallslides` / `wallslides --ui` — Native Control Window (~420×340 px) that saves `config.ini`, signals hot reload to the daemon, and exits cleanly to return 100% of GUI memory.
-  - `wallslides --next` — Signals the running daemon for instant switching or runs standalone.
-- **Double-Buffered Prefetch & Offline Fallback:**
-  - Swaps pre-downloaded `next.jpg` → `current.jpg` and sets desktop wallpaper immediately, then prefetches the next unseen wallpaper in the background.
-  - Tracks seen slugs using 8-byte **FNV-1a 64-bit** hashes in `history.bin` with automatic page advancement.
-  - Detects `DSMsg` daily rate-limit headers and network failures, falling back to cached wallpapers in `pool/`.
+## Điểm nổi bật
 
-## Supported WallpapersWide Feeds
+- **Binary siêu nhỏ (< 100 KB):** Đã đo thực tế **94.0 KB (`96,256` bytes)** trên `x86_64-pc-windows-msvc` (đã nhúng sẵn manifest Common Controls v6 + PerMonitorV2, WinHTTP, cửa sổ Win32, Dark Mode tiêu đề và System Tray) — hoàn toàn không dùng UPX.
+- **Zero-Dependency (0 crate ngoài):** `[dependencies]`, `[dev-dependencies]` và `[build-dependencies]` hoàn toàn trống. Gọi trực tiếp Raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` trên Windows; nạp động `libcurl.so.4` và `libgtk-3.so.0` qua `dlopen` trên Linux).
+- **Không dùng `core::fmt` ở runtime:** Tự xây dựng bộ đệm stack (`StackBuf<N>`) và ghi thẳng stdout/stderr qua lời gọi hệ điều hành.
+- **Kiến trúc Single-Binary Dual-Mode:**
+  - `wallslides --daemon` — Chạy ngầm hẹn giờ (0% CPU khi chờ), hỗ trợ đánh thức tức thì qua IPC và tích hợp **System Tray** (`Shell_NotifyIconW`) trên Windows. Trên Linux tuyệt đối không nạp thư viện GTK3.
+  - `wallslides` hoặc `wallslides --ui` — Mở cửa sổ điều khiển gốc (~420×340 px); khi bấm **Save & Hide**, ứng dụng lưu `config.ini`, gửi tín hiệu reload nóng tới daemon rồi thoát hoàn toàn để trả lại 100% RAM giao diện.
+  - `wallslides --next` — Gửi tín hiệu đổi ảnh ngay tới daemon đang chạy (hoặc chạy trực tiếp nếu daemon chưa bật).
+- **Tải trước (Double-Buffered Prefetch) & Fallback Offline:**
+  - Hoán đổi tức thì ảnh tải sẵn `next.jpg` → `current.jpg` và áp dụng hình nền ngay, sau đó tải trước ảnh kế tiếp ở luồng nền.
+  - Lưu lịch sử ảnh đã xem bằng mã băm **FNV-1a 64-bit** (8 byte/ảnh) trong `history.bin`, tự động chuyển trang khi hết ảnh mới.
+  - Tự bắt header giới hạn tải `DSMsg` hoặc lỗi mạng để tự động chuyển sang chọn ngẫu nhiên ảnh đã lưu trong thư mục `pool/`.
 
-- `top` — Top wallpapers
-- `latest` — Latest wallpapers
-- `random` — Random wallpapers
-- `category` — All 27 standard categories (`Aero`, `Animals`, `Architecture`, ..., `Nature`, ..., `Vintage`)
-- `favorites` — Favorites by WallpapersWide username
+## Các nguồn ảnh WallpapersWide hỗ trợ
 
-## Usage
+- `top` — Ảnh nền hàng đầu
+- `latest` — Ảnh nền mới nhất
+- `random` — Ảnh nền ngẫu nhiên
+- `category` — Đầy đủ 27 chuyên mục chuẩn (`Aero`, `Animals`, `Architecture`, ..., `Nature`, ..., `Vintage`)
+- `favorites` — Ảnh yêu thích theo tài khoản WallpapersWide (`username`)
+
+## Cách sử dụng
 
 ```text
-wallslides [MODE] [OPTIONS]
+wallslides [CHẾ_ĐỘ] [TÙY_CHỌN]
 
-MODES:
-  --ui                   Open control window (default)
-  --daemon               Run background scheduler (with System Tray on Windows)
-  --next                 Signal running daemon (or switch immediately if no daemon)
-  --reload               Signal running daemon to reload config.ini
-  --quit                 Signal running daemon to exit cleanly
-  --print-url            Print the resolved RSS feed URL for the active config
-  -h, --help             Print help
-  -V, --version          Print version
+CHẾ ĐỘ (MODES):
+  --ui                   Mở cửa sổ điều khiển (mặc định)
+  --daemon               Chạy nền theo lịch (kèm biểu tượng System Tray trên Windows)
+  --next                 Gửi lệnh đổi ảnh tới daemon (hoặc đổi ngay nếu chưa bật daemon)
+  --reload               Gửi tín hiệu yêu cầu daemon tải lại config.ini
+  --quit                 Yêu cầu daemon đang chạy thoát an toàn
+  --print-url            In URL RSS feed theo cấu hình hiện tại
+  -h, --help             Hiển thị hướng dẫn sử dụng
+  -V, --version          Hiển thị phiên bản
 
-OPTIONS:
+TÙY CHỌN (OPTIONS):
   --mode <MODE>          top | latest | random | favorites | category
-  --category <NAME>      Category name (e.g. "Nature", "Black and White")
-  --user <USERNAME>      WallpapersWide username (for favorites mode)
-  --resolution <WxH>     Target resolution (e.g. 1920x1080) or auto
+  --category <NAME>      Tên chuyên mục (vd: "Nature", "Black and White")
+  --user <USERNAME>      Tên tài khoản WallpapersWide (khi dùng chế độ favorites)
+  --resolution <WxH>     Độ phân giải mục tiêu (vd: 1920x1080) hoặc auto
   --style <STYLE>        fill | stretch | center | tile
-  --interval <MINUTES>   Rotation interval in minutes (1..10080)
-  --page <N>             Starting RSS page number (>= 1)
-  --no-prefetch          Skip post-switch prefetch during standalone --next
-  --out <PATH>           Download .jpg to PATH without changing desktop wallpaper
+  --interval <MINUTES>   Chu kỳ đổi ảnh theo phút (1..10080)
+  --page <N>             Số trang RSS bắt đầu (>= 1)
+  --no-prefetch          Bỏ qua bước tải trước sau khi chạy --next độc lập
+  --out <PATH>           Tải ảnh .jpg ra đường dẫn PATH mà không đổi hình nền desktop
 ```
 
-### Examples
+### Ví dụ nhanh
 
 ```bash
-# Open the native Control Window
+# Mở cửa sổ điều khiển giao diện
 wallslides
 
-# Start background daemon (adds System Tray icon on Windows)
+# Chạy nền kèm biểu tượng ở System Tray (Windows)
 wallslides --daemon
 
-# Switch wallpaper immediately (signals daemon if running)
+# Đổi hình nền ngay lập tức
 wallslides --next
 
-# Download a single wallpaper without modifying the desktop
+# Tải 1 ảnh nền về file riêng mà không thay đổi màn hình nền hiện tại
 wallslides --next --mode category --category "Black and White" --resolution 2560x1440 --out wall.jpg
 ```
 
-## Configuration & Data Paths
+> **Mẹo dùng giao diện:** Ô **Category / User** chỉ mở khóa khi **Mode** là `Category` (chọn trong 27 chuyên mục) hoặc `Favorites` (nhập `username`). Khi để `Top` / `Latest` / `Random`, ô này sẽ tự động khóa vì 3 feed đó không lọc theo chuyên mục.
 
-| Platform | `config.ini` | Cache (`current.jpg`, `next.jpg`, `history.bin`, `pool/`) |
+## Vị trí file cấu hình & bộ nhớ đệm
+
+| Hệ điều hành | File `config.ini` | Thư mục Cache (`current.jpg`, `next.jpg`, `history.bin`, `pool/`) |
 | :--- | :--- | :--- |
 | **Windows** | `%LOCALAPPDATA%\WallSlides\config.ini` | `%LOCALAPPDATA%\WallSlides\` |
 | **Linux** | `~/.config/wallslides/config.ini` | `~/.cache/wallslides/` |
 
-### Linux Desktop Environment Support
+### Hỗ trợ môi trường Desktop trên Linux
 
-Display resolution is detected from `/sys/class/drm/card*-*/modes`. Wallpaper application automatically dispatches by `$WAYLAND_DISPLAY` and `$XDG_CURRENT_DESKTOP`:
+Độ phân giải màn hình được tự động đọc từ `/sys/class/drm/card*-*/modes`. Ứng dụng tự nhận diện `$WAYLAND_DISPLAY` và `$XDG_CURRENT_DESKTOP` để gọi trình đặt hình nền phù hợp:
 
-- **Wayland (Sway / Hyprland / Niri):** `swww` (fallback `swaybg`)
-- **GNOME / Cinnamon:** `gsettings` (`picture-uri` + `picture-uri-dark`)
+- **Wayland (Sway / Hyprland / Niri):** `swww` (dự phòng `swaybg`)
+- **GNOME / Cinnamon:** `gsettings` (`picture-uri` và `picture-uri-dark`)
 - **KDE Plasma:** `plasma-apply-wallpaperimage`
 - **XFCE:** `xfconf-query`
-- **Minimal X11:** `feh`
+- **X11 tối giản:** `feh`
 
-## Building from Source
+## Biên dịch từ mã nguồn
 
-### Development & Tests (Stable Rust, Edition 2024)
+### Kiểm tra & chạy Unit Test (Rust Stable, Edition 2024)
 
 ```bash
 cargo check --all-targets
 cargo test
 ```
 
-### Sub-100 KB Release Build (Rust Nightly + `rust-src`)
+### Biên dịch bản Release < 100 KB (Rust Nightly + `rust-src`)
 
-Install the `rust-src` component for nightly once:
+Cài đặt thành phần `rust-src` cho bản nightly (chỉ cần làm 1 lần):
 
 ```bash
 rustup component add rust-src --toolchain nightly
 ```
 
-Then run the platform release script (enforces the `< 100 KB` size gate):
+Sau đó chạy script build release tương ứng (tự kiểm tra ràng buộc kích thước `< 100 KB`):
 
 - **Windows (`x86_64-pc-windows-msvc`):**
   ```powershell
@@ -112,37 +116,36 @@ Then run the platform release script (enforces the `< 100 KB` size gate):
   ./scripts/build-release.sh
   ```
 
-## Project Layout
+## Cấu trúc dự án
 
 ```text
-├── Cargo.toml                 # Zero external crates + size-optimized [profile.release]
-├── .cargo/config.toml         # Target-isolated MSVC and GNU linker flags
-├── build.rs                   # Zero-dep MSVC manifest embedding
-├── assets/app.manifest        # Windows Common Controls v6 + PerMonitorV2 DPI
-├── scripts/                   # Nightly build-std <100 KB release build scripts
+├── Cargo.toml                 # Chính sách 0 crate ngoài & cấu hình [profile.release] tối ưu kích thước
+├── .cargo/config.toml         # Cờ Linker tách riêng cho MSVC và GNU ld
+├── build.rs                   # Nhúng app.manifest trên MSVC không cần crate ngoài
+├── assets/app.manifest        # Bật Windows Common Controls v6 + PerMonitorV2 DPI
+├── scripts/                   # Script build release nightly build-std (< 100 KB)
 └── src/
-    ├── main.rs                # Entrypoint, manual CLI parser, daemon scheduler
-    ├── buf.rs                 # StackBuf<N> zero-allocation string/number builder
-    ├── rng.rs                 # Xorshift64 PRNG & 32-hex DSID generator
-    ├── rss.rs                 # URL builder, slug normalizer, zero-copy XML parser
-    ├── config.rs              # Flat key=value config.ini parser/writer
-    ├── cache.rs               # FNV-1a history.bin, prefetch double-buffer, offline pool
-    ├── ipc.rs                 # Windows Named Events / Linux PID + SIGUSR1/SIGUSR2
+    ├── main.rs                # Điểm vào chương trình, CLI parser thủ công, vòng lặp daemon
+    ├── buf.rs                 # StackBuf<N> thay thế format! (không cấp phát heap)
+    ├── rng.rs                 # Xorshift64 PRNG & bộ sinh mã DSID 32 ký tự hex
+    ├── rss.rs                 # Tạo URL RSS, chuẩn hóa slug, bóc tách XML zero-copy
+    ├── config.rs              # Đọc/ghi config.ini dạng key=value siêu nhẹ
+    ├── cache.rs               # Lịch sử FNV-1a (history.bin), prefetch double-buffer, pool offline
+    ├── ipc.rs                 # IPC đánh thức tức thì (Windows Named Event / Linux SIGUSR1 & SIGUSR2)
     ├── platform/
-    │   ├── mod.rs             # Platform trait, URL/header/JPEG validation
+    │   ├── mod.rs             # Trait Platform, parser URL/header, kiểm tra JPEG & DSMsg
     │   ├── windows.rs         # Raw FFI: WinHTTP, DPI/GetSystemMetrics, Registry, SPI
-    │   └── linux.rs           # Raw FFI: dlopen libcurl.so.4, DRM modes, DE setters
+    │   └── linux.rs           # Raw FFI: dlopen libcurl.so.4, DRM modes, lệnh đổi hình nền DE
     └── ui/
-        ├── mod.rs             # Shared FormState, presets, autostart, open-folder
-        ├── win32_gui.rs       # Raw Win32 Control Window + Dark Mode + System Tray
-        └── linux_gtk_ffi.rs   # Raw dlopen libgtk-3.so.0 Control Window
+        ├── mod.rs             # Trạng thái Form chung, preset, tự khởi động cùng máy, mở thư mục
+        ├── win32_gui.rs       # Cửa sổ Win32 thuần + Dark Mode tiêu đề + System Tray
+        └── linux_gtk_ffi.rs   # Cửa sổ GTK3 nạp động libgtk-3.so.0 qua dlopen
 ```
 
-## License
+## Giấy phép
 
-Copyright (C) 2026 HuynhBio
+Bản quyền (C) 2026 HuynhBio
 
-This program is free software: you can redistribute it and/or modify it under the terms of the **GNU General Public License** as published by the Free Software Foundation, either **version 3** of the License, or (at your option) any later version (`GPL-3.0-or-later`).
+Dự án được phát hành theo giấy phép **GNU General Public License v3.0 hoặc mới hơn (`GPL-3.0-or-later`)** — bạn có quyền tự do sử dụng, nghiên cứu, chia sẻ và chỉnh sửa mã nguồn theo các điều khoản của giấy phép GPLv3.
 
-See [LICENSE](LICENSE) for the full license text.
-
+Xem toàn văn giấy phép tại [LICENSE](LICENSE).
