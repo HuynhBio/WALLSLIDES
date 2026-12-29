@@ -1,0 +1,19 @@
+[package]
+name = "wallslides"
+version = "0.1.0"
+edition = "2024"
+
+# Zero external crates policy: keep all dependency sections empty (no windows-sys, libc, winres, etc.).
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+

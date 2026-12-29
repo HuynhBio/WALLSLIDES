@@ -1,0 +1,25 @@
+# Rust build outputs
+/target/
+
+# Visual Studio & IDE caches
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local agent & graphify caches
+graphify-out/
+.agents/
+
+# Compiled binaries, symbols, linker maps, and runtime artifacts
+*.exe
+*.pdb
+*.map
+*.log
+*.tmp
+config.ini
+history.bin
+current.jpg
+next.jpg
