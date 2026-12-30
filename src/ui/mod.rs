@@ -401,14 +401,7 @@ pub fn ensure_daemon_running() {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("--daemon")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
+        let _ = crate::platform::linux::spawn_detached("/proc/self/exe", &["--daemon"]);
     }
 }
 
@@ -441,14 +434,7 @@ pub fn spawn_self_ui() {
 /// Spawns a separate short-lived `<self> --ui` process on Linux (used by the Linux System Tray).
 #[cfg(target_os = "linux")]
 pub fn spawn_self_ui() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .arg("--ui")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+    let _ = crate::platform::linux::spawn_detached("/proc/self/exe", &["--ui"]);
 }
 
 #[cfg(target_os = "windows")]
@@ -708,13 +694,9 @@ pub fn open_folder(dir: &Path) {
 /// Opens the cache folder via `xdg-open` on Linux.
 #[cfg(target_os = "linux")]
 pub fn open_folder(dir: &Path) {
-    use std::process::{Command, Stdio};
-    let _ = Command::new("xdg-open")
-        .arg(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    if let Some(dir_str) = dir.to_str() {
+        let _ = crate::platform::linux::spawn_detached("xdg-open", &[dir_str]);
+    }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]

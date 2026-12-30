@@ -6,12 +6,18 @@ An ultra-lightweight, zero-dependency, cross-platform wallpaper changer for **Wa
 
 ## Highlights
 
-- **Tiny Binary (< 100 KB):** Measured **94.0 KB (`96,256` bytes)** on `x86_64-pc-windows-msvc` (including embedded Common Controls v6 + PerMonitorV2 manifest, WinHTTP, Win32 Control Window, Dark Mode title bar, and System Tray) — no UPX.
-- **Zero External Crates:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are completely empty. Uses raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` on Windows; dynamic `dlopen` of `libcurl.so.4` and `libgtk-3.so.0` on Linux).
+- **Tiny Binary (< 100 KB):** Measured **99.0 KB (`101,376` bytes)** on `x86_64-pc-windows-msvc` (including bilingual Vietnamese/English UI, embedded app icon, Common Controls v6 + PerMonitorV2 manifest, WinHTTP, Win32 Control Window, Dark Mode title bar, and System Tray) — no UPX.
+- **Zero External Crates:** `[dependencies]`, `[dev-dependencies]`, and `[build-dependencies]` are completely empty. Uses raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` on Windows; dynamic `dlopen` of `libcurl.so.4`, `libgtk-3.so.0`, and `libayatana-appindicator3.so.1` on Linux).
+- **Bilingual UI (Vietnamese / English):** Defaults to Vietnamese (`lang=vi`) with a live **Language / Ngôn ngữ** switcher in the Control Window and localized System Tray menus on both Windows and Linux (persisted in `config.ini`).
+- **Always-On System Tray (Windows & Linux) & Hide-to-Tray:**
+  - Launching the Control Window automatically ensures `--daemon` + System Tray icon are active (`Shell_NotifyIconW` on Windows; `AppIndicator3` with `GtkStatusIcon` fallback on Linux, silently skipped in headless sessions).
+  - Clicking **Minimize (`_`)**, **Close (`X`)**, or **Save & Hide** hides the window to the System Tray and releases 100% of Control Window RAM.
+  - Double-clicking `wallslides.exe` on Windows opens no console window (`windows_subsystem = "windows"`), while CLI invocations still attach to the parent console.
+- **Embedded Custom App Icon:** `assets/wallslides.ico` embedded into the Windows PE binary via a pure-Rust `.res` generator in `build.rs`; `assets/wallslides.svg` auto-installed to `~/.local/share/icons/hicolor/scalable/apps/` on Linux.
 - **Zero `core::fmt` in Runtime Code:** Uses stack-allocated byte buffers (`StackBuf<N>`) and direct OS stdout/stderr writes.
 - **Single-Binary Dual-Mode Architecture:**
-  - `wallslides --daemon` — Low-RAM background scheduler (0% CPU while idle) with instant IPC wakeup and Windows System Tray (`Shell_NotifyIconW`). Never loads GTK3 on Linux.
-  - `wallslides` / `wallslides --ui` — Native Control Window (~420×340 px) that saves `config.ini`, signals hot reload to the daemon, and exits cleanly to return 100% of GUI memory.
+  - `wallslides --daemon` — Low-RAM background scheduler (0% CPU while idle) with instant IPC wakeup and native System Tray on both Windows and Linux.
+  - `wallslides` / `wallslides --ui` — Native Control Window (~430×344 px); focuses the existing window if already open.
   - `wallslides --next` — Signals the running daemon for instant switching or runs standalone.
 - **Double-Buffered Prefetch & Offline Fallback:**
   - Swaps pre-downloaded `next.jpg` → `current.jpg` and sets desktop wallpaper immediately, then prefetches the next unseen wallpaper in the background.
@@ -32,8 +38,8 @@ An ultra-lightweight, zero-dependency, cross-platform wallpaper changer for **Wa
 wallslides [MODE] [OPTIONS]
 
 MODES:
-  --ui                   Open control window (default)
-  --daemon               Run background scheduler (with System Tray on Windows)
+  --ui                   Open control window (default; ensures daemon + System Tray)
+  --daemon               Run background scheduler with System Tray (Windows & Linux)
   --next                 Signal running daemon (or switch immediately if no daemon)
   --reload               Signal running daemon to reload config.ini
   --quit                 Signal running daemon to exit cleanly
@@ -56,10 +62,10 @@ OPTIONS:
 ### Examples
 
 ```bash
-# Open the native Control Window
+# Open the native Control Window (also ensures System Tray daemon is running)
 wallslides
 
-# Start background daemon (adds System Tray icon on Windows)
+# Start background daemon with System Tray icon (Windows & Linux)
 wallslides --daemon
 
 # Switch wallpaper immediately (signals daemon if running)
@@ -97,13 +103,14 @@ cargo test
 
 ### Sub-100 KB Release Build (Rust Nightly + `rust-src`)
 
-Install the `rust-src` component for nightly once:
+Install the `nightly` toolchain and `rust-src` component once:
 
 ```bash
+rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
 ```
 
-Then run the platform release script (enforces the `< 100 KB` size gate):
+Then run the platform release script (invokes nightly via `rustup`, uses `-Z build-std` + `-C panic=immediate-abort`, and enforces the `< 100 KB` size gate):
 
 - **Windows (`x86_64-pc-windows-msvc`):**
   ```powershell
@@ -114,20 +121,25 @@ Then run the platform release script (enforces the `< 100 KB` size gate):
   ./scripts/build-release.sh
   ```
 
+> **Note for Arch / Manjaro Linux:** Install Rust via `rustup` (rather than only the distro `rust` package) so `rustup run nightly` and `rust-src` are available.
+
 ## Project Layout
 
 ```text
 ├── Cargo.toml                 # Zero external crates + size-optimized [profile.release]
 ├── .cargo/config.toml         # Target-isolated MSVC and GNU linker flags
-├── build.rs                   # Zero-dep MSVC manifest embedding
-├── assets/app.manifest        # Windows Common Controls v6 + PerMonitorV2 DPI
+├── build.rs                   # Zero-dep MSVC manifest + pure-Rust Win32 .res icon embedding
+├── assets/
+│   ├── app.manifest           # Windows Common Controls v6 + PerMonitorV2 DPI
+│   ├── wallslides.ico         # Windows app icon (16×16 & 32×32 PNG-in-ICO)
+│   └── wallslides.svg         # Linux scalable tray & launcher icon
 ├── scripts/                   # Nightly build-std <100 KB release build scripts
 └── src/
     ├── main.rs                # Entrypoint, manual CLI parser, daemon scheduler
     ├── buf.rs                 # StackBuf<N> zero-allocation string/number builder
     ├── rng.rs                 # Xorshift64 PRNG & 32-hex DSID generator
     ├── rss.rs                 # URL builder, slug normalizer, zero-copy XML parser
-    ├── config.rs              # Flat key=value config.ini parser/writer
+    ├── config.rs              # Flat key=value config.ini parser/writer (with lang=vi|en)
     ├── cache.rs               # FNV-1a history.bin, prefetch double-buffer, offline pool
     ├── ipc.rs                 # Windows Named Events / Linux PID + SIGUSR1/SIGUSR2
     ├── platform/
@@ -135,9 +147,9 @@ Then run the platform release script (enforces the `< 100 KB` size gate):
     │   ├── windows.rs         # Raw FFI: WinHTTP, DPI/GetSystemMetrics, Registry, SPI
     │   └── linux.rs           # Raw FFI: dlopen libcurl.so.4, DRM modes, DE setters
     └── ui/
-        ├── mod.rs             # Shared FormState, presets, autostart, open-folder
+        ├── mod.rs             # Shared FormState, Vi/En string tables, presets, autostart
         ├── win32_gui.rs       # Raw Win32 Control Window + Dark Mode + System Tray
-        └── linux_gtk_ffi.rs   # Raw dlopen libgtk-3.so.0 Control Window
+        └── linux_gtk_ffi.rs   # Raw dlopen GTK3 Control Window + AppIndicator3/GtkStatusIcon Tray
 ```
 
 ## License

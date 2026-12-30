@@ -415,7 +415,26 @@ fn spawn_background_prefetch(
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        use core::ffi::c_void;
+
+        unsafe extern "C" fn thread_entry(param: *mut c_void) -> *mut c_void {
+            // SAFETY: `param` was produced by `Box::into_raw(Box::new(job))` and is consumed once.
+            let boxed = unsafe { Box::from_raw(param.cast::<PrefetchJob>()) };
+            run_prefetch_job(*boxed);
+            core::ptr::null_mut()
+        }
+
+        let raw_job = Box::into_raw(Box::new(job)).cast::<c_void>();
+        if !platform::linux::spawn_detached_thread(thread_entry, raw_job) {
+            // SAFETY: Thread was not created, so `raw_job` is still uniquely owned here.
+            let reclaimed = unsafe { Box::from_raw(raw_job.cast::<PrefetchJob>()) };
+            reclaimed.busy.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let spawn_res = std::thread::Builder::new()
             .stack_size(256 * 1024)

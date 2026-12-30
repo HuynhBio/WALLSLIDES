@@ -36,7 +36,7 @@ if [ ! -f "${SYSROOT}/lib/rustlib/src/rust/library/Cargo.lock" ]; then
     rustup component add rust-src --toolchain "${TOOLCHAIN}"
 fi
 
-export RUSTFLAGS="-C target-feature=-crt-static -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--build-id=none -Z unstable-options -C panic=immediate-abort"
+export RUSTFLAGS="-C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--build-id=none -C link-arg=-Wl,-z,noseparate-code -C link-arg=-Wl,--strip-all -Z unstable-options -C panic=immediate-abort"
 
 # Invoke via `rustup run` so nightly works even if /usr/bin/cargo precedes ~/.cargo/bin in PATH.
 rustup run "${TOOLCHAIN}" cargo build --release \
@@ -46,7 +46,8 @@ rustup run "${TOOLCHAIN}" cargo build --release \
 
 BIN="target/${TARGET}/release/wallslides"
 SIZE="$(wc -c < "${BIN}" | tr -d ' ')"
-echo "Built ${REPO_ROOT}/${BIN}: ${SIZE} bytes"
+SIZE_KB="$(awk "BEGIN { printf \"%.1f\", ${SIZE} / 1024 }")"
+echo "Built ${REPO_ROOT}/${BIN}: ${SIZE} bytes (${SIZE_KB} KB)"
 
 if [ "${SIZE}" -ge "${MAX_BYTES}" ]; then
     echo "ERROR: binary size (${SIZE} bytes) exceeded the 100 KB (${MAX_BYTES} bytes) budget!" >&2

@@ -6,12 +6,18 @@
 
 ## Điểm nổi bật
 
-- **Binary siêu nhỏ (< 100 KB):** Đã đo thực tế **94.0 KB (`96,256` bytes)** trên `x86_64-pc-windows-msvc` (đã nhúng sẵn manifest Common Controls v6 + PerMonitorV2, WinHTTP, cửa sổ Win32, Dark Mode tiêu đề và System Tray) — hoàn toàn không dùng UPX.
-- **Zero-Dependency (0 crate ngoài):** `[dependencies]`, `[dev-dependencies]` và `[build-dependencies]` hoàn toàn trống. Gọi trực tiếp Raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` trên Windows; nạp động `libcurl.so.4` và `libgtk-3.so.0` qua `dlopen` trên Linux).
+- **Binary siêu nhỏ (< 100 KB):** Đã đo thực tế **99.0 KB (`101,376` bytes)** trên `x86_64-pc-windows-msvc` (đã bao gồm giao diện song ngữ Tiếng Việt/English, icon ứng dụng nhúng, manifest Common Controls v6 + PerMonitorV2, WinHTTP, cửa sổ Win32, Dark Mode tiêu đề và System Tray) — hoàn toàn không dùng UPX.
+- **Zero-Dependency (0 crate ngoài):** `[dependencies]`, `[dev-dependencies]` và `[build-dependencies]` hoàn toàn trống. Gọi trực tiếp Raw OS FFI (`winhttp.dll`, `user32.dll`, `advapi32.dll`, `shell32.dll`, `dwmapi.dll` trên Windows; nạp động `libcurl.so.4`, `libgtk-3.so.0` và `libayatana-appindicator3.so.1` qua `dlopen` trên Linux).
+- **Song ngữ Tiếng Việt / English:** Mặc định giao diện **Tiếng Việt**, có ô chọn **Ngôn ngữ** đổi trực tiếp ngay trên cửa sổ điều khiển và đồng bộ xuống menu chuột phải System Tray (lưu `lang=vi|en` trong `config.ini`).
+- **System Tray luôn sẵn sàng (Windows & Linux) + Thu gọn về khay hệ thống:**
+  - Khi mở cửa sổ điều khiển, ứng dụng tự động kích hoạt `--daemon` để biểu tượng **WallSlides** luôn hiện trên System Tray (`Shell_NotifyIconW` trên Windows; `AppIndicator3` / `GtkStatusIcon` trên Linux, tự bỏ qua khi chạy headless).
+  - Bấm thu nhỏ (`_`), đóng (`X`), hoặc **Lưu & Ẩn** đều ẩn về khay hệ thống và giải phóng 100% RAM cửa sổ giao diện.
+  - Nhấp đúp file `.exe` trên Windows không hiện cửa sổ terminal (`windows_subsystem = "windows"`), nhưng vẫn xuất log bình thường khi gọi từ CLI.
+- **Biểu tượng (Icon) riêng được nhúng sẵn:** `assets/wallslides.ico` nhúng trực tiếp vào PE resource Windows bằng `build.rs` thuần Rust; `assets/wallslides.svg` tự động cài vào `~/.local/share/icons/hicolor/scalable/apps/` trên Linux.
 - **Không dùng `core::fmt` ở runtime:** Tự xây dựng bộ đệm stack (`StackBuf<N>`) và ghi thẳng stdout/stderr qua lời gọi hệ điều hành.
 - **Kiến trúc Single-Binary Dual-Mode:**
-  - `wallslides --daemon` — Chạy ngầm hẹn giờ (0% CPU khi chờ), hỗ trợ đánh thức tức thì qua IPC và tích hợp **System Tray** (`Shell_NotifyIconW`) trên Windows. Trên Linux tuyệt đối không nạp thư viện GTK3.
-  - `wallslides` hoặc `wallslides --ui` — Mở cửa sổ điều khiển gốc (~420×340 px); khi bấm **Save & Hide**, ứng dụng lưu `config.ini`, gửi tín hiệu reload nóng tới daemon rồi thoát hoàn toàn để trả lại 100% RAM giao diện.
+  - `wallslides --daemon` — Chạy ngầm hẹn giờ (0% CPU khi chờ), hỗ trợ đánh thức tức thì qua IPC và hiển thị biểu tượng **System Tray** trên cả Windows lẫn Linux.
+  - `wallslides` hoặc `wallslides --ui` — Mở cửa sổ điều khiển gốc (~430×344 px); tự focus cửa sổ đang mở nếu gọi lặp lại.
   - `wallslides --next` — Gửi tín hiệu đổi ảnh ngay tới daemon đang chạy (hoặc chạy trực tiếp nếu daemon chưa bật).
 - **Tải trước (Double-Buffered Prefetch) & Fallback Offline:**
   - Hoán đổi tức thì ảnh tải sẵn `next.jpg` → `current.jpg` và áp dụng hình nền ngay, sau đó tải trước ảnh kế tiếp ở luồng nền.
@@ -32,8 +38,8 @@
 wallslides [CHẾ_ĐỘ] [TÙY_CHỌN]
 
 CHẾ ĐỘ (MODES):
-  --ui                   Mở cửa sổ điều khiển (mặc định)
-  --daemon               Chạy nền theo lịch (kèm biểu tượng System Tray trên Windows)
+  --ui                   Mở cửa sổ điều khiển (mặc định; tự bật daemon + System Tray)
+  --daemon               Chạy nền theo lịch kèm biểu tượng System Tray (Windows & Linux)
   --next                 Gửi lệnh đổi ảnh tới daemon (hoặc đổi ngay nếu chưa bật daemon)
   --reload               Gửi tín hiệu yêu cầu daemon tải lại config.ini
   --quit                 Yêu cầu daemon đang chạy thoát an toàn
@@ -56,10 +62,10 @@ TÙY CHỌN (OPTIONS):
 ### Ví dụ nhanh
 
 ```bash
-# Mở cửa sổ điều khiển giao diện
+# Mở cửa sổ điều khiển giao diện (tự bật sẵn biểu tượng khay hệ thống)
 wallslides
 
-# Chạy nền kèm biểu tượng ở System Tray (Windows)
+# Chạy nền kèm biểu tượng ở System Tray (Windows & Linux)
 wallslides --daemon
 
 # Đổi hình nền ngay lập tức
@@ -69,7 +75,9 @@ wallslides --next
 wallslides --next --mode category --category "Black and White" --resolution 2560x1440 --out wall.jpg
 ```
 
-> **Mẹo dùng giao diện:** Ô **Category / User** chỉ mở khóa khi **Mode** là `Category` (chọn trong 27 chuyên mục) hoặc `Favorites` (nhập `username`). Khi để `Top` / `Latest` / `Random`, ô này sẽ tự động khóa vì 3 feed đó không lọc theo chuyên mục.
+> **Mẹo dùng giao diện:**
+> - Ô **Chuyên mục / User** chỉ mở khóa khi **Chế độ** là *Chuyên mục (Category)* (chọn trong 27 chuyên mục) hoặc *Yêu thích (Favorites)* (nhập `username`). Khi để *Hàng đầu / Mới nhất / Ngẫu nhiên*, ô này sẽ tự động khóa vì 3 feed đó không lọc theo chuyên mục.
+> - Chọn **Ngôn ngữ** (`Tiếng Việt` / `English`) để đổi ngôn ngữ ngay lập tức; nhấn **Lưu & Ẩn** để lưu vào `config.ini` và cập nhật menu System Tray.
 
 ## Vị trí file cấu hình & bộ nhớ đệm
 
@@ -99,13 +107,14 @@ cargo test
 
 ### Biên dịch bản Release < 100 KB (Rust Nightly + `rust-src`)
 
-Cài đặt thành phần `rust-src` cho bản nightly (chỉ cần làm 1 lần):
+Cài đặt toolchain `nightly` và thành phần `rust-src` (chỉ cần làm 1 lần):
 
 ```bash
+rustup toolchain install nightly
 rustup component add rust-src --toolchain nightly
 ```
 
-Sau đó chạy script build release tương ứng (tự kiểm tra ràng buộc kích thước `< 100 KB`):
+Sau đó chạy script build release tương ứng (tự chạy qua `rustup`, dùng `-Z build-std` + `-C panic=immediate-abort` và tự kiểm tra ràng buộc `< 100 KB`):
 
 - **Windows (`x86_64-pc-windows-msvc`):**
   ```powershell
@@ -116,20 +125,25 @@ Sau đó chạy script build release tương ứng (tự kiểm tra ràng buộc
   ./scripts/build-release.sh
   ```
 
+> **Lưu ý trên Arch / Manjaro Linux:** Nên cài Rust qua `rustup` (thay vì chỉ gói `rust` hệ thống) để có sẵn `rustup run nightly` và thành phần `rust-src`.
+
 ## Cấu trúc dự án
 
 ```text
 ├── Cargo.toml                 # Chính sách 0 crate ngoài & cấu hình [profile.release] tối ưu kích thước
 ├── .cargo/config.toml         # Cờ Linker tách riêng cho MSVC và GNU ld
-├── build.rs                   # Nhúng app.manifest trên MSVC không cần crate ngoài
-├── assets/app.manifest        # Bật Windows Common Controls v6 + PerMonitorV2 DPI
+├── build.rs                   # Nhúng app.manifest & tạo Win32 .res nhúng icon không cần crate ngoài
+├── assets/
+│   ├── app.manifest           # Bật Windows Common Controls v6 + PerMonitorV2 DPI
+│   ├── wallslides.ico         # Icon ứng dụng Windows (16×16 & 32×32 PNG-in-ICO)
+│   └── wallslides.svg         # Icon vector cho khay hệ thống & menu Linux
 ├── scripts/                   # Script build release nightly build-std (< 100 KB)
 └── src/
     ├── main.rs                # Điểm vào chương trình, CLI parser thủ công, vòng lặp daemon
     ├── buf.rs                 # StackBuf<N> thay thế format! (không cấp phát heap)
     ├── rng.rs                 # Xorshift64 PRNG & bộ sinh mã DSID 32 ký tự hex
     ├── rss.rs                 # Tạo URL RSS, chuẩn hóa slug, bóc tách XML zero-copy
-    ├── config.rs              # Đọc/ghi config.ini dạng key=value siêu nhẹ
+    ├── config.rs              # Đọc/ghi config.ini dạng key=value siêu nhẹ (kèm lang=vi|en)
     ├── cache.rs               # Lịch sử FNV-1a (history.bin), prefetch double-buffer, pool offline
     ├── ipc.rs                 # IPC đánh thức tức thì (Windows Named Event / Linux SIGUSR1 & SIGUSR2)
     ├── platform/
@@ -137,9 +151,9 @@ Sau đó chạy script build release tương ứng (tự kiểm tra ràng buộc
     │   ├── windows.rs         # Raw FFI: WinHTTP, DPI/GetSystemMetrics, Registry, SPI
     │   └── linux.rs           # Raw FFI: dlopen libcurl.so.4, DRM modes, lệnh đổi hình nền DE
     └── ui/
-        ├── mod.rs             # Trạng thái Form chung, preset, tự khởi động cùng máy, mở thư mục
+        ├── mod.rs             # Trạng thái Form chung, bảng ngôn ngữ Vi/En, preset, tự khởi động
         ├── win32_gui.rs       # Cửa sổ Win32 thuần + Dark Mode tiêu đề + System Tray
-        └── linux_gtk_ffi.rs   # Cửa sổ GTK3 nạp động libgtk-3.so.0 qua dlopen
+        └── linux_gtk_ffi.rs   # Cửa sổ GTK3 + System Tray (AppIndicator3 / GtkStatusIcon) qua dlopen
 ```
 
 ## Giấy phép

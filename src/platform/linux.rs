@@ -4,7 +4,6 @@
 use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 use crate::buf::StackBuf;
 use crate::config::WallpaperStyle;
@@ -39,6 +38,49 @@ unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+const O_RDWR: c_int = 2;
+
+unsafe extern "C" {
+    fn fork() -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+#[link(name = "pthread")]
+unsafe extern "C" {
+    fn pthread_create(
+        thread: *mut usize,
+        attr: *const c_void,
+        start_routine: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        arg: *mut c_void,
+    ) -> c_int;
+    fn pthread_detach(thread: usize) -> c_int;
+}
+
+/// Spawns a detached OS thread via `pthread_create` + `pthread_detach` (avoids `std::thread` bloat).
+pub fn spawn_detached_thread(
+    entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> bool {
+    let mut tid: usize = 0;
+    // SAFETY: `entry` has the exact POSIX `void* (*)(void*)` signature; `arg` ownership transfers on 0.
+    let rc = unsafe { pthread_create(&mut tid, core::ptr::null(), entry, arg) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `tid` was just created by `pthread_create` and is detached once.
+    unsafe {
+        let _ = pthread_detach(tid);
+    }
+    true
 }
 
 type CurlEasyInitFn = unsafe extern "C" fn() -> *mut c_void;
@@ -462,20 +504,17 @@ fn set_gnome_wallpaper(
 }
 
 fn set_xfce_wallpaper(path_str: &str) -> Result<(), WallpaperError> {
-    let output = Command::new("xfconf-query")
-        .args(["-c", "xfce4-desktop", "-l"])
-        .stderr(Stdio::null())
-        .output();
-
     let mut applied = false;
-    if let Ok(out) = output
-        && out.status.success()
-        && let Ok(text) = core::str::from_utf8(&out.stdout)
+    if let Some(stdout) = run_cmd_capture_stdout("xfconf-query", &["-c", "xfce4-desktop", "-l"])
+        && let Ok(text) = core::str::from_utf8(&stdout)
     {
         for prop in text.lines() {
             if prop.ends_with("/last-image")
-                && run_cmd("xfconf-query", &["-c", "xfce4-desktop", "-p", prop, "-s", path_str])
-                    .is_ok()
+                && run_cmd(
+                    "xfconf-query",
+                    &["-c", "xfce4-desktop", "-p", prop, "-s", path_str],
+                )
+                .is_ok()
             {
                 applied = true;
             }
@@ -514,14 +553,11 @@ fn set_wayland_wlroots_wallpaper(path_str: &str, style: WallpaperStyle) -> Resul
         WallpaperStyle::Center => "center",
         WallpaperStyle::Tile => "tile",
     };
-    Command::new("swaybg")
-        .args(["-i", path_str, "-m", swaybg_mode])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| WallpaperError::CommandFailed)
+    if spawn_detached("swaybg", &["-i", path_str, "-m", swaybg_mode]) {
+        Ok(())
+    } else {
+        Err(WallpaperError::CommandFailed)
+    }
 }
 
 fn set_feh_wallpaper(path_str: &str, style: WallpaperStyle) -> Result<(), WallpaperError> {
@@ -534,18 +570,165 @@ fn set_feh_wallpaper(path_str: &str, style: WallpaperStyle) -> Result<(), Wallpa
     run_cmd("feh", &[flag, path_str])
 }
 
-fn run_cmd(program: &str, args: &[&str]) -> Result<(), WallpaperError> {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|_| WallpaperError::CommandFailed)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(WallpaperError::CommandFailed)
+/// Packed NUL-terminated argv buffer prepared on the stack before `fork()`.
+struct PosixArgv {
+    storage: [u8; 2048],
+    offsets: [u16; 16],
+    argc: usize,
+    ptrs: [*const c_char; 16],
+}
+
+impl PosixArgv {
+    fn build(program: &str, args: &[&str]) -> Option<Self> {
+        let mut out = Self {
+            storage: [0u8; 2048],
+            offsets: [0u16; 16],
+            argc: 0,
+            ptrs: [core::ptr::null(); 16],
+        };
+        let mut pos = 0usize;
+
+        for s in core::iter::once(program).chain(args.iter().copied()) {
+            let bytes = s.as_bytes();
+            if out.argc + 1 >= out.ptrs.len()
+                || bytes.contains(&0)
+                || pos.saturating_add(bytes.len()).saturating_add(1) > out.storage.len()
+            {
+                return None;
+            }
+            out.storage[pos..pos + bytes.len()].copy_from_slice(bytes);
+            out.storage[pos + bytes.len()] = 0;
+            out.offsets[out.argc] = pos as u16;
+            out.argc += 1;
+            pos += bytes.len() + 1;
+        }
+        Some(out)
+    }
+
+    /// Resolves stored byte offsets to pointers into `self.storage` at its final stack address.
+    fn resolve_ptrs(&mut self) -> *const *const c_char {
+        let base = self.storage.as_ptr();
+        for i in 0..self.argc {
+            let off = usize::from(self.offsets[i]);
+            // SAFETY: `off` was validated in `build` to lie within `self.storage`.
+            self.ptrs[i] = unsafe { base.add(off).cast::<c_char>() };
+        }
+        self.ptrs[self.argc] = core::ptr::null();
+        self.ptrs.as_ptr()
+    }
+}
+
+/// Redirects stdin/stdout/stderr (except `keep_stdout`) to `/dev/null` in a forked child.
+unsafe fn redirect_stdio_devnull(keep_stdout: bool) {
+    // SAFETY: Async-signal-safe POSIX syscalls inside a freshly forked child process.
+    unsafe {
+        let devnull = open(c"/dev/null".as_ptr(), O_RDWR);
+        if devnull >= 0 {
+            let _ = dup2(devnull, 0);
+            if !keep_stdout {
+                let _ = dup2(devnull, 1);
+            }
+            let _ = dup2(devnull, 2);
+            if devnull > 2 {
+                let _ = close(devnull);
+            }
+        }
+    }
+}
+
+/// Spawns a detached background process via double-`fork` + `execvp` (zero zombies, avoids `std::process`).
+pub fn spawn_detached(program: &str, args: &[&str]) -> bool {
+    let Some(mut argv) = PosixArgv::build(program, args) else {
+        return false;
+    };
+    let argv_ptr = argv.resolve_ptrs();
+    // SAFETY: `argv` is prepared before `fork()`; children invoke only async-signal-safe syscalls.
+    unsafe {
+        let pid = fork();
+        if pid < 0 {
+            return false;
+        }
+        if pid == 0 {
+            let grand = fork();
+            if grand == 0 {
+                redirect_stdio_devnull(false);
+                let _ = execvp(*argv_ptr, argv_ptr);
+                _exit(127);
+            }
+            _exit(if grand < 0 { 1 } else { 0 });
+        }
+        let mut status: c_int = 0;
+        let _ = waitpid(pid, &mut status, 0);
+        status == 0
+    }
+}
+
+/// Runs a command synchronously with stdio silenced and returns `Ok(())` on exit status 0.
+pub fn run_cmd(program: &str, args: &[&str]) -> Result<(), WallpaperError> {
+    let mut argv = PosixArgv::build(program, args).ok_or(WallpaperError::CommandFailed)?;
+    let argv_ptr = argv.resolve_ptrs();
+    // SAFETY: `argv` is prepared before `fork()`; child invokes only async-signal-safe syscalls.
+    unsafe {
+        let pid = fork();
+        if pid < 0 {
+            return Err(WallpaperError::CommandFailed);
+        }
+        if pid == 0 {
+            redirect_stdio_devnull(false);
+            let _ = execvp(*argv_ptr, argv_ptr);
+            _exit(127);
+        }
+        let mut status: c_int = 0;
+        if waitpid(pid, &mut status, 0) < 0 {
+            return Err(WallpaperError::CommandFailed);
+        }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(WallpaperError::CommandFailed)
+        }
+    }
+}
+
+fn run_cmd_capture_stdout(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut argv = PosixArgv::build(program, args)?;
+    let argv_ptr = argv.resolve_ptrs();
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: `pipe` initializes `fds[0..2]`; child uses only async-signal-safe syscalls.
+    unsafe {
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let pid = fork();
+        if pid < 0 {
+            let _ = close(fds[0]);
+            let _ = close(fds[1]);
+            return None;
+        }
+        if pid == 0 {
+            let _ = close(fds[0]);
+            let _ = dup2(fds[1], 1);
+            let _ = close(fds[1]);
+            redirect_stdio_devnull(true);
+            let _ = execvp(*argv_ptr, argv_ptr);
+            _exit(127);
+        }
+        let _ = close(fds[1]);
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while out.len() < 64 * 1024 {
+            let n = read(fds[0], chunk.as_mut_ptr().cast::<c_void>(), chunk.len());
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n as usize]);
+        }
+        let _ = close(fds[0]);
+        let mut status: c_int = 0;
+        if waitpid(pid, &mut status, 0) < 0 || status != 0 {
+            return None;
+        }
+        Some(out)
     }
 }
 

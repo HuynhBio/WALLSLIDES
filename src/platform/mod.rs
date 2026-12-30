@@ -4,7 +4,7 @@
 mod windows;
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 
 use std::path::Path;
 
