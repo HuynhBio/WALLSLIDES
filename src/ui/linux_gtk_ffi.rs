@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/wallslides.svg");
 
 use crate::buf::{StackBuf, parse_u32_ascii};
-use crate::config::{MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES};
+use crate::config::{Language, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES};
 use crate::ipc::{signal_next, signal_quit};
 use crate::rss::CATEGORIES;
 use crate::ui::{
-    FormState, MODE_LABELS, RESOLUTION_PRESETS, STYLE_LABELS, SecondaryFieldKind,
-    category_to_index, ensure_daemon_running, format_auto_resolution_label, index_to_mode,
-    index_to_style, mode_to_index, resolution_to_index, secondary_field_kind, spawn_self_ui,
-    style_to_index,
+    FormState, LANG_LABELS, RESOLUTION_PRESETS, SecondaryFieldKind, category_to_index,
+    ensure_daemon_running, format_auto_resolution_label, index_to_lang, index_to_mode,
+    index_to_style, lang_to_index, mode_to_index, resolution_to_index, secondary_field_kind,
+    spawn_self_ui, style_to_index, ui_strings,
 };
 
 const RTLD_LAZY: c_int = 1;
@@ -80,8 +80,10 @@ type GtkLabelSetTextFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type GtkWidgetSetIntFn = unsafe extern "C" fn(*mut c_void, c_int);
 type GtkComboBoxTextNewFn = unsafe extern "C" fn() -> *mut c_void;
 type GtkComboBoxTextAppendTextFn = unsafe extern "C" fn(*mut c_void, *const c_char);
+type GtkComboBoxTextRemoveAllFn = unsafe extern "C" fn(*mut c_void);
 type GtkComboBoxGetActiveFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type GtkComboBoxSetActiveFn = unsafe extern "C" fn(*mut c_void, c_int);
+type GtkButtonSetLabelFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type GtkEntryNewFn = unsafe extern "C" fn() -> *mut c_void;
 type GtkEntrySetTextFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type GtkEntryGetTextFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
@@ -146,8 +148,10 @@ struct GtkLib {
     gtk_widget_set_visible: GtkWidgetSetIntFn,
     gtk_combo_box_text_new: GtkComboBoxTextNewFn,
     gtk_combo_box_text_append_text: GtkComboBoxTextAppendTextFn,
+    gtk_combo_box_text_remove_all: Option<GtkComboBoxTextRemoveAllFn>,
     gtk_combo_box_get_active: GtkComboBoxGetActiveFn,
     gtk_combo_box_set_active: GtkComboBoxSetActiveFn,
+    gtk_button_set_label: Option<GtkButtonSetLabelFn>,
     gtk_entry_new: GtkEntryNewFn,
     gtk_entry_set_text: GtkEntrySetTextFn,
     gtk_entry_get_text: GtkEntryGetTextFn,
@@ -224,8 +228,10 @@ impl GtkLib {
                     handle,
                     c"gtk_combo_box_text_append_text",
                 )?,
+                gtk_combo_box_text_remove_all: load_sym(handle, c"gtk_combo_box_text_remove_all"),
                 gtk_combo_box_get_active: load_sym(handle, c"gtk_combo_box_get_active")?,
                 gtk_combo_box_set_active: load_sym(handle, c"gtk_combo_box_set_active")?,
+                gtk_button_set_label: load_sym(handle, c"gtk_button_set_label"),
                 gtk_entry_new: load_sym(handle, c"gtk_entry_new")?,
                 gtk_entry_set_text: load_sym(handle, c"gtk_entry_set_text")?,
                 gtk_entry_get_text: load_sym(handle, c"gtk_entry_get_text")?,
@@ -435,6 +441,13 @@ struct GtkUiCtx {
     gtk: GtkLib,
     form: FormState,
     window: *mut c_void,
+    lbl_mode: *mut c_void,
+    lbl_cat_user: *mut c_void,
+    lbl_res: *mut c_void,
+    lbl_style: *mut c_void,
+    lbl_interval: *mut c_void,
+    lbl_system: *mut c_void,
+    lbl_lang: *mut c_void,
     cb_mode: *mut c_void,
     cb_category: *mut c_void,
     ed_user: *mut c_void,
@@ -443,7 +456,11 @@ struct GtkUiCtx {
     sp_interval: *mut c_void,
     chk_auto: *mut c_void,
     chk_autostart: *mut c_void,
+    cb_lang: *mut c_void,
     lbl_status: *mut c_void,
+    btn_next: *mut c_void,
+    btn_folder: *mut c_void,
+    btn_save: *mut c_void,
 }
 
 /// Opens the native GTK3 Control Window (~420x340) via `dlopen("libgtk-3.so.0")`.
@@ -468,11 +485,13 @@ pub fn run_control_window(form: FormState) -> bool {
         return false;
     }
 
+    let s = ui_strings(form.cfg.lang);
+
     // SAFETY: All widget pointers are created and owned on the GTK main thread.
     unsafe {
         let window = (gtk.gtk_window_new)(GTK_WINDOW_TOPLEVEL);
-        (gtk.gtk_window_set_title)(window, c"WallSlides Control".as_ptr());
-        (gtk.gtk_window_set_default_size)(window, 420, 320);
+        set_window_title_str(&gtk, window, s.title);
+        (gtk.gtk_window_set_default_size)(window, 430, 350);
         (gtk.gtk_window_set_resizable)(window, 0);
         (gtk.gtk_container_set_border_width)(window, 14);
         if let (Some(set_icon), Some((_, icon_path))) = (
@@ -493,17 +512,17 @@ pub fn run_control_window(form: FormState) -> bool {
         (gtk.gtk_container_add)(window, grid);
 
         // Row 0: Mode
-        attach_label(&gtk, grid, c"Mode:", 0);
+        let lbl_mode = attach_label_str(&gtk, grid, s.lbl_mode, 0);
         let cb_mode = (gtk.gtk_combo_box_text_new)();
         (gtk.gtk_widget_set_hexpand)(cb_mode, 1);
-        for &m in &MODE_LABELS {
+        for &m in &s.modes {
             append_combo_str(&gtk, cb_mode, m);
         }
         (gtk.gtk_combo_box_set_active)(cb_mode, mode_to_index(form.cfg.mode) as c_int);
         (gtk.gtk_grid_attach)(grid, cb_mode, 1, 0, 2, 1);
 
         // Row 1: Category / User
-        attach_label(&gtk, grid, c"Category / User:", 1);
+        let lbl_cat_user = attach_label_str(&gtk, grid, s.lbl_cat_user, 1);
         let cb_category = (gtk.gtk_combo_box_text_new)();
         (gtk.gtk_widget_set_hexpand)(cb_category, 1);
         for &cat in &CATEGORIES {
@@ -521,11 +540,11 @@ pub fn run_control_window(form: FormState) -> bool {
         (gtk.gtk_grid_attach)(grid, ed_user, 1, 1, 2, 1);
 
         // Row 2: Resolution
-        attach_label(&gtk, grid, c"Resolution:", 2);
+        let lbl_res = attach_label_str(&gtk, grid, s.lbl_resolution, 2);
         let cb_res = (gtk.gtk_combo_box_text_new)();
         (gtk.gtk_widget_set_hexpand)(cb_res, 1);
         let mut auto_lbl = StackBuf::<48>::new();
-        format_auto_resolution_label(form.detected_res.as_str(), &mut auto_lbl);
+        format_auto_resolution_label(form.cfg.lang, form.detected_res.as_str(), &mut auto_lbl);
         append_combo_str(&gtk, cb_res, auto_lbl.as_str());
         for &preset in &RESOLUTION_PRESETS[1..] {
             append_combo_str(&gtk, cb_res, preset);
@@ -537,17 +556,17 @@ pub fn run_control_window(form: FormState) -> bool {
         (gtk.gtk_grid_attach)(grid, cb_res, 1, 2, 2, 1);
 
         // Row 3: Display Style
-        attach_label(&gtk, grid, c"Display Style:", 3);
+        let lbl_style = attach_label_str(&gtk, grid, s.lbl_style, 3);
         let cb_style = (gtk.gtk_combo_box_text_new)();
         (gtk.gtk_widget_set_hexpand)(cb_style, 1);
-        for &st in &STYLE_LABELS {
+        for &st in &s.styles {
             append_combo_str(&gtk, cb_style, st);
         }
         (gtk.gtk_combo_box_set_active)(cb_style, style_to_index(form.cfg.style) as c_int);
         (gtk.gtk_grid_attach)(grid, cb_style, 1, 3, 2, 1);
 
         // Row 4: Interval + Auto
-        attach_label(&gtk, grid, c"Interval (min):", 4);
+        let lbl_interval = attach_label_str(&gtk, grid, s.lbl_interval, 4);
         let sp_interval = (gtk.gtk_spin_button_new_with_range)(
             f64::from(MIN_INTERVAL_MINUTES),
             f64::from(MAX_INTERVAL_MINUTES),
@@ -556,39 +575,56 @@ pub fn run_control_window(form: FormState) -> bool {
         (gtk.gtk_spin_button_set_value)(sp_interval, f64::from(form.cfg.interval_minutes));
         (gtk.gtk_grid_attach)(grid, sp_interval, 1, 4, 1, 1);
 
-        let chk_auto = (gtk.gtk_check_button_new_with_label)(c"Auto change".as_ptr());
+        let chk_auto = new_check_button_str(&gtk, s.chk_auto);
         (gtk.gtk_toggle_button_set_active)(chk_auto, i32::from(form.cfg.auto_change));
         (gtk.gtk_grid_attach)(grid, chk_auto, 2, 4, 1, 1);
 
         // Row 5: System Autostart
-        attach_label(&gtk, grid, c"System:", 5);
-        let chk_autostart = (gtk.gtk_check_button_new_with_label)(c"Start with OS".as_ptr());
+        let lbl_system = attach_label_str(&gtk, grid, s.lbl_system, 5);
+        let chk_autostart = new_check_button_str(&gtk, s.chk_autostart);
         (gtk.gtk_toggle_button_set_active)(chk_autostart, i32::from(form.cfg.autostart));
         (gtk.gtk_grid_attach)(grid, chk_autostart, 1, 5, 2, 1);
 
-        // Row 6: Status
+        // Row 6: Language
+        let lbl_lang = attach_label_str(&gtk, grid, s.lbl_lang, 6);
+        let cb_lang = (gtk.gtk_combo_box_text_new)();
+        (gtk.gtk_widget_set_hexpand)(cb_lang, 1);
+        for &lang_name in &LANG_LABELS {
+            append_combo_str(&gtk, cb_lang, lang_name);
+        }
+        (gtk.gtk_combo_box_set_active)(cb_lang, lang_to_index(form.cfg.lang) as c_int);
+        (gtk.gtk_grid_attach)(grid, cb_lang, 1, 6, 2, 1);
+
+        // Row 7: Status
         let mut status_c = StackBuf::<280>::new();
-        let _ = status_c.push_str("Status: ");
+        let _ = status_c.push_str(s.status_prefix);
         let _ = status_c.push_str(form.status.as_str());
         let _ = status_c.push_nul();
         let lbl_status = (gtk.gtk_label_new)(status_c.as_bytes().as_ptr().cast::<c_char>());
         (gtk.gtk_widget_set_halign)(lbl_status, GTK_ALIGN_START);
-        (gtk.gtk_grid_attach)(grid, lbl_status, 0, 6, 3, 1);
+        (gtk.gtk_grid_attach)(grid, lbl_status, 0, 7, 3, 1);
 
-        // Row 7: Buttons
+        // Row 8: Buttons
         let btn_box = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 8);
-        let btn_next = (gtk.gtk_button_new_with_label)(c"Next Now".as_ptr());
-        let btn_folder = (gtk.gtk_button_new_with_label)(c"Open Folder".as_ptr());
-        let btn_save = (gtk.gtk_button_new_with_label)(c"Save & Hide".as_ptr());
+        let btn_next = new_button_str(&gtk, s.btn_next);
+        let btn_folder = new_button_str(&gtk, s.btn_folder);
+        let btn_save = new_button_str(&gtk, s.btn_save);
         (gtk.gtk_box_pack_start)(btn_box, btn_next, 1, 1, 0);
         (gtk.gtk_box_pack_start)(btn_box, btn_folder, 1, 1, 0);
         (gtk.gtk_box_pack_start)(btn_box, btn_save, 1, 1, 0);
-        (gtk.gtk_grid_attach)(grid, btn_box, 0, 7, 3, 1);
+        (gtk.gtk_grid_attach)(grid, btn_box, 0, 8, 3, 1);
 
         let mut ctx = Box::new(GtkUiCtx {
             gtk,
             form,
             window,
+            lbl_mode,
+            lbl_cat_user,
+            lbl_res,
+            lbl_style,
+            lbl_interval,
+            lbl_system,
+            lbl_lang,
             cb_mode,
             cb_category,
             ed_user,
@@ -597,7 +633,11 @@ pub fn run_control_window(form: FormState) -> bool {
             sp_interval,
             chk_auto,
             chk_autostart,
+            cb_lang,
             lbl_status,
+            btn_next,
+            btn_folder,
+            btn_save,
         });
 
         let ctx_ptr = (&mut *ctx as *mut GtkUiCtx).cast::<c_void>();
@@ -627,6 +667,13 @@ pub fn run_control_window(form: FormState) -> bool {
             cb_mode,
             c"changed",
             on_mode_changed as *const c_void,
+            ctx_ptr,
+        );
+        connect_signal(
+            &ctx.gtk,
+            cb_lang,
+            c"changed",
+            on_lang_changed as *const c_void,
             ctx_ptr,
         );
         connect_signal(
@@ -669,16 +716,16 @@ struct LinuxTrayCtx {
 ///
 /// Uses `libayatana-appindicator3.so.1` / `libappindicator3.so.1` (Wayland/GNOME/KDE/XFCE)
 /// with fallback to `GtkStatusIcon` (`libgtk-3.so.0`), and silently skips on headless sessions.
-pub fn spawn_linux_tray_thread() {
+pub fn spawn_linux_tray_thread(lang: Language) {
     if !has_linux_display() {
         return;
     }
     let _ = std::thread::Builder::new()
         .stack_size(512 * 1024)
-        .spawn(run_linux_tray_loop);
+        .spawn(move || run_linux_tray_loop(lang));
 }
 
-fn run_linux_tray_loop() {
+fn run_linux_tray_loop(lang: Language) {
     let Some(gtk) = GtkLib::load() else {
         return;
     };
@@ -690,13 +737,15 @@ fn run_linux_tray_loop() {
         return;
     }
 
+    let s = ui_strings(lang);
+
     // SAFETY: Menu and tray widgets live on this dedicated GTK tray thread.
     unsafe {
         let menu = (gtk.gtk_menu_new)();
-        let item_next = (gtk.gtk_menu_item_new_with_label)(c"Next Wallpaper".as_ptr());
-        let item_settings = (gtk.gtk_menu_item_new_with_label)(c"Settings".as_ptr());
+        let item_next = new_menu_item_str(&gtk, s.tray_next);
+        let item_settings = new_menu_item_str(&gtk, s.tray_settings);
         let item_sep = (gtk.gtk_separator_menu_item_new)();
-        let item_exit = (gtk.gtk_menu_item_new_with_label)(c"Exit".as_ptr());
+        let item_exit = new_menu_item_str(&gtk, s.tray_exit);
 
         (gtk.gtk_menu_shell_append)(menu, item_next);
         (gtk.gtk_menu_shell_append)(menu, item_settings);
@@ -809,12 +858,60 @@ fn run_linux_tray_loop() {
     }
 }
 
-unsafe fn attach_label(gtk: &GtkLib, grid: *mut c_void, text: &CStr, row: c_int) {
-    let lbl = unsafe { (gtk.gtk_label_new)(text.as_ptr()) };
+unsafe fn attach_label_str(gtk: &GtkLib, grid: *mut c_void, text: &str, row: c_int) -> *mut c_void {
+    let cbuf = str_to_c_buf(text);
+    let lbl = unsafe { (gtk.gtk_label_new)(cbuf.as_bytes().as_ptr().cast::<c_char>()) };
     unsafe {
         (gtk.gtk_widget_set_halign)(lbl, GTK_ALIGN_START);
         (gtk.gtk_grid_attach)(grid, lbl, 0, row, 1, 1);
     }
+    lbl
+}
+
+fn str_to_c_buf(text: &str) -> StackBuf<96> {
+    let mut cbuf = StackBuf::<96>::new();
+    let max = text.len().min(95);
+    let _ = cbuf.push_bytes(&text.as_bytes()[..max]);
+    let _ = cbuf.push_nul();
+    cbuf
+}
+
+unsafe fn set_window_title_str(gtk: &GtkLib, window: *mut c_void, text: &str) {
+    let cbuf = str_to_c_buf(text);
+    unsafe {
+        (gtk.gtk_window_set_title)(window, cbuf.as_bytes().as_ptr().cast::<c_char>());
+    }
+}
+
+unsafe fn set_label_str(gtk: &GtkLib, label: *mut c_void, text: &str) {
+    let cbuf = str_to_c_buf(text);
+    unsafe {
+        (gtk.gtk_label_set_text)(label, cbuf.as_bytes().as_ptr().cast::<c_char>());
+    }
+}
+
+unsafe fn set_button_label_str(gtk: &GtkLib, btn: *mut c_void, text: &str) {
+    if let Some(f) = gtk.gtk_button_set_label {
+        let cbuf = str_to_c_buf(text);
+        unsafe {
+            f(btn, cbuf.as_bytes().as_ptr().cast::<c_char>());
+        }
+    }
+}
+
+unsafe fn new_check_button_str(gtk: &GtkLib, text: &str) -> *mut c_void {
+    let cbuf = str_to_c_buf(text);
+    unsafe { (gtk.gtk_check_button_new_with_label)(cbuf.as_bytes().as_ptr().cast::<c_char>()) }
+}
+
+unsafe fn new_button_str(gtk: &GtkLib, text: &str) -> *mut c_void {
+    let cbuf = str_to_c_buf(text);
+    unsafe { (gtk.gtk_button_new_with_label)(cbuf.as_bytes().as_ptr().cast::<c_char>()) }
+}
+
+unsafe fn new_menu_item_str(gtk: &GtkLib, text: &str) -> *mut c_void {
+    let cbuf = str_to_c_buf(text);
+    unsafe { (gtk.gtk_menu_item_new_with_label)(cbuf.as_bytes().as_ptr().cast::<c_char>()) }
 }
 
 unsafe fn append_combo_str(gtk: &GtkLib, combo: *mut c_void, text: &str) {
@@ -911,6 +1008,83 @@ fn read_gtk_controls(ctx: &mut GtkUiCtx) {
 
         ctx.form.cfg.auto_change = (ctx.gtk.gtk_toggle_button_get_active)(ctx.chk_auto) != 0;
         ctx.form.cfg.autostart = (ctx.gtk.gtk_toggle_button_get_active)(ctx.chk_autostart) != 0;
+        let lang_idx = (ctx.gtk.gtk_combo_box_get_active)(ctx.cb_lang).max(0) as usize;
+        ctx.form.cfg.lang = index_to_lang(lang_idx);
+    }
+}
+
+unsafe fn apply_language_gtk(ctx: &GtkUiCtx) {
+    let s = ui_strings(ctx.form.cfg.lang);
+    unsafe {
+        set_window_title_str(&ctx.gtk, ctx.window, s.title);
+        set_label_str(&ctx.gtk, ctx.lbl_mode, s.lbl_mode);
+        set_label_str(&ctx.gtk, ctx.lbl_cat_user, s.lbl_cat_user);
+        set_label_str(&ctx.gtk, ctx.lbl_res, s.lbl_resolution);
+        set_label_str(&ctx.gtk, ctx.lbl_style, s.lbl_style);
+        set_label_str(&ctx.gtk, ctx.lbl_interval, s.lbl_interval);
+        set_label_str(&ctx.gtk, ctx.lbl_system, s.lbl_system);
+        set_label_str(&ctx.gtk, ctx.lbl_lang, s.lbl_lang);
+        set_button_label_str(&ctx.gtk, ctx.chk_auto, s.chk_auto);
+        set_button_label_str(&ctx.gtk, ctx.chk_autostart, s.chk_autostart);
+        set_button_label_str(&ctx.gtk, ctx.btn_next, s.btn_next);
+        set_button_label_str(&ctx.gtk, ctx.btn_folder, s.btn_folder);
+        set_button_label_str(&ctx.gtk, ctx.btn_save, s.btn_save);
+
+        if let Some(remove_all) = ctx.gtk.gtk_combo_box_text_remove_all {
+            let mode_sel = (ctx.gtk.gtk_combo_box_get_active)(ctx.cb_mode).max(0);
+            remove_all(ctx.cb_mode);
+            for &m in &s.modes {
+                append_combo_str(&ctx.gtk, ctx.cb_mode, m);
+            }
+            (ctx.gtk.gtk_combo_box_set_active)(ctx.cb_mode, mode_sel);
+
+            let res_sel = (ctx.gtk.gtk_combo_box_get_active)(ctx.cb_res).max(0);
+            remove_all(ctx.cb_res);
+            let mut auto_lbl = StackBuf::<48>::new();
+            format_auto_resolution_label(
+                ctx.form.cfg.lang,
+                ctx.form.detected_res.as_str(),
+                &mut auto_lbl,
+            );
+            append_combo_str(&ctx.gtk, ctx.cb_res, auto_lbl.as_str());
+            for &preset in &RESOLUTION_PRESETS[1..] {
+                append_combo_str(&ctx.gtk, ctx.cb_res, preset);
+            }
+            (ctx.gtk.gtk_combo_box_set_active)(ctx.cb_res, res_sel);
+
+            let style_sel = (ctx.gtk.gtk_combo_box_get_active)(ctx.cb_style).max(0);
+            remove_all(ctx.cb_style);
+            for &st in &s.styles {
+                append_combo_str(&ctx.gtk, ctx.cb_style, st);
+            }
+            (ctx.gtk.gtk_combo_box_set_active)(ctx.cb_style, style_sel);
+        }
+
+        let mut line = StackBuf::<280>::new();
+        let _ = line.push_str(s.status_prefix);
+        let _ = line.push_str(ctx.form.status.as_str());
+        let _ = line.push_nul();
+        (ctx.gtk.gtk_label_set_text)(ctx.lbl_status, line.as_bytes().as_ptr().cast::<c_char>());
+    }
+}
+
+unsafe extern "C" fn on_lang_changed(_widget: *mut c_void, user_data: *mut c_void) {
+    if user_data.is_null() {
+        return;
+    }
+    let ctx = unsafe { &mut *user_data.cast::<GtkUiCtx>() };
+    let prev_ready = ui_strings(ctx.form.cfg.lang).status_ready;
+    let idx = unsafe { (ctx.gtk.gtk_combo_box_get_active)(ctx.cb_lang).max(0) as usize };
+    ctx.form.cfg.lang = index_to_lang(idx);
+    if ctx.form.status.as_str() == prev_ready {
+        ctx.form.status.clear();
+        let _ = ctx
+            .form
+            .status
+            .push_str(ui_strings(ctx.form.cfg.lang).status_ready);
+    }
+    unsafe {
+        apply_language_gtk(ctx);
     }
 }
 
@@ -973,7 +1147,7 @@ unsafe extern "C" fn on_next_clicked(_widget: *mut c_void, user_data: *mut c_voi
     ctx.form.action_next_now();
 
     let mut line = StackBuf::<280>::new();
-    let _ = line.push_str("Status: ");
+    let _ = line.push_str(ui_strings(ctx.form.cfg.lang).status_prefix);
     let _ = line.push_str(ctx.form.status.as_str());
     let _ = line.push_nul();
     unsafe {

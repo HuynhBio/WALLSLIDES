@@ -3,13 +3,14 @@
 use core::ffi::c_void;
 
 use crate::buf::{StackBuf, parse_u32_ascii};
+use crate::config::Language;
 use crate::ipc::IpcEvent;
 use crate::rss::CATEGORIES;
 use crate::ui::{
-    FormState, MODE_LABELS, RESOLUTION_PRESETS, STYLE_LABELS, SecondaryFieldKind,
-    category_to_index, encode_utf16_nul, ensure_daemon_running, format_auto_resolution_label,
-    index_to_mode, index_to_style, mode_to_index, resolution_to_index, secondary_field_kind,
-    spawn_self_ui, style_to_index,
+    FormState, LANG_LABELS, RESOLUTION_PRESETS, SecondaryFieldKind, category_to_index,
+    encode_utf16_nul, ensure_daemon_running, format_auto_resolution_label, index_to_lang,
+    index_to_mode, index_to_style, lang_to_index, mode_to_index, resolution_to_index,
+    secondary_field_kind, spawn_self_ui, style_to_index, ui_strings,
 };
 
 type Hwnd = *mut c_void;
@@ -68,6 +69,7 @@ const WM_APP_FORCE_CLOSE: u32 = WM_USER + 2;
 const SC_MINIMIZE: usize = 0xF020;
 
 const CB_ADDSTRING: u32 = 0x0143;
+const CB_RESETCONTENT: u32 = 0x014B;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 const CBN_SELCHANGE: u16 = 1;
@@ -116,6 +118,7 @@ const ID_INTERVAL_EDIT: usize = 106;
 const ID_AUTO_CHECK: usize = 107;
 const ID_AUTOSTART_CHECK: usize = 108;
 const ID_STATUS_LABEL: usize = 109;
+const ID_LANG_COMBO: usize = 110;
 const ID_BTN_NEXT: usize = 201;
 const ID_BTN_FOLDER: usize = 202;
 const ID_BTN_SAVE: usize = 203;
@@ -309,6 +312,14 @@ unsafe extern "system" {
 
 struct ControlWindowData {
     form: FormState,
+    hwnd: Hwnd,
+    lbl_mode: Hwnd,
+    lbl_cat_user: Hwnd,
+    lbl_res: Hwnd,
+    lbl_style: Hwnd,
+    lbl_interval: Hwnd,
+    lbl_system: Hwnd,
+    lbl_lang: Hwnd,
     cb_mode: Hwnd,
     cb_category: Hwnd,
     ed_user: Hwnd,
@@ -317,10 +328,14 @@ struct ControlWindowData {
     ed_interval: Hwnd,
     chk_auto: Hwnd,
     chk_autostart: Hwnd,
+    cb_lang: Hwnd,
     lbl_status: Hwnd,
+    btn_next: Hwnd,
+    btn_folder: Hwnd,
+    btn_save: Hwnd,
 }
 
-/// Runs the native Win32 Control Window (~420x340) and returns when closed.
+/// Runs the native Win32 Control Window (~430x344) and returns when closed.
 pub fn run_control_window(form: FormState) -> bool {
     let class_name = encode_utf16_nul::<32>("WallSlidesControlClass");
     // Focus existing Control Window if already open instead of creating duplicates.
@@ -337,7 +352,7 @@ pub fn run_control_window(form: FormState) -> bool {
 
     // SAFETY: `GetModuleHandleW(null)` returns the current executable's HINSTANCE.
     let h_inst = unsafe { GetModuleHandleW(core::ptr::null()) };
-    let title = encode_utf16_nul::<32>("WallSlides Control");
+    let empty_w: [u16; 1] = [0];
 
     // SAFETY: Registering a window class with a valid `WndProc` and embedded app icon.
     let wc = WndClassExW {
@@ -363,7 +378,7 @@ pub fn run_control_window(form: FormState) -> bool {
         left: 0,
         top: 0,
         right: 430,
-        bottom: 310,
+        bottom: 344,
     };
     // SAFETY: `rect` is a valid mutable stack `Rect`.
     unsafe {
@@ -377,7 +392,7 @@ pub fn run_control_window(form: FormState) -> bool {
         CreateWindowExW(
             0,
             class_name.as_ptr(),
-            title.as_ptr(),
+            empty_w.as_ptr(),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -399,15 +414,11 @@ pub fn run_control_window(form: FormState) -> bool {
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
 
     // Row 1: Mode
-    create_label(hwnd, h_inst, font, "Mode:", 16, 18, 125, 22, 0);
+    let lbl_mode = create_label(hwnd, h_inst, font, 16, 18, 125, 22, 0);
     let cb_mode = create_combo(hwnd, h_inst, font, 148, 15, 264, 180, ID_MODE_COMBO);
-    for &label in &MODE_LABELS {
-        combo_add_str(cb_mode, label);
-    }
-    combo_set_cursel(cb_mode, mode_to_index(form.cfg.mode));
 
     // Row 2: Category dropdown & Username edit (overlapping; visibility toggled by Mode)
-    create_label(hwnd, h_inst, font, "Category / User:", 16, 52, 125, 22, 0);
+    let lbl_cat_user = create_label(hwnd, h_inst, font, 16, 52, 125, 22, 0);
     let cb_category = create_combo(hwnd, h_inst, font, 148, 49, 264, 240, ID_CATEGORY_COMBO);
     for &cat in &CATEGORIES {
         combo_add_str(cb_category, cat);
@@ -428,26 +439,15 @@ pub fn run_control_window(form: FormState) -> bool {
     );
 
     // Row 3: Resolution
-    create_label(hwnd, h_inst, font, "Resolution:", 16, 86, 125, 22, 0);
+    let lbl_res = create_label(hwnd, h_inst, font, 16, 86, 125, 22, 0);
     let cb_res = create_combo(hwnd, h_inst, font, 148, 83, 264, 180, ID_RES_COMBO);
-    let mut auto_lbl = StackBuf::<48>::new();
-    format_auto_resolution_label(form.detected_res.as_str(), &mut auto_lbl);
-    combo_add_str(cb_res, auto_lbl.as_str());
-    for &preset in &RESOLUTION_PRESETS[1..] {
-        combo_add_str(cb_res, preset);
-    }
-    combo_set_cursel(cb_res, resolution_to_index(form.cfg.resolution.as_str()));
 
     // Row 4: Display Style
-    create_label(hwnd, h_inst, font, "Display Style:", 16, 120, 125, 22, 0);
+    let lbl_style = create_label(hwnd, h_inst, font, 16, 120, 125, 22, 0);
     let cb_style = create_combo(hwnd, h_inst, font, 148, 117, 264, 140, ID_STYLE_COMBO);
-    for &st in &STYLE_LABELS {
-        combo_add_str(cb_style, st);
-    }
-    combo_set_cursel(cb_style, style_to_index(form.cfg.style));
 
     // Row 5: Interval + Auto checkbox
-    create_label(hwnd, h_inst, font, "Interval (min):", 16, 154, 125, 22, 0);
+    let lbl_interval = create_label(hwnd, h_inst, font, 16, 154, 125, 22, 0);
     let mut mins_buf = StackBuf::<16>::new();
     let _ = mins_buf.push_u32(form.cfg.interval_minutes);
     let ed_interval = create_edit(
@@ -462,26 +462,15 @@ pub fn run_control_window(form: FormState) -> bool {
         ES_NUMBER,
         ID_INTERVAL_EDIT,
     );
-    let chk_auto = create_checkbox(
-        hwnd,
-        h_inst,
-        font,
-        "Auto change",
-        240,
-        153,
-        170,
-        22,
-        ID_AUTO_CHECK,
-    );
+    let chk_auto = create_checkbox(hwnd, h_inst, font, 240, 153, 170, 22, ID_AUTO_CHECK);
     set_checkbox(chk_auto, form.cfg.auto_change);
 
     // Row 6: System Autostart
-    create_label(hwnd, h_inst, font, "System:", 16, 188, 125, 22, 0);
+    let lbl_system = create_label(hwnd, h_inst, font, 16, 188, 125, 22, 0);
     let chk_autostart = create_checkbox(
         hwnd,
         h_inst,
         font,
-        "Start with Windows",
         148,
         187,
         264,
@@ -490,51 +479,65 @@ pub fn run_control_window(form: FormState) -> bool {
     );
     set_checkbox(chk_autostart, form.cfg.autostart);
 
-    // Row 7: Status bar
-    let mut status_text = StackBuf::<280>::new();
-    let _ = status_text.push_str("Status: ");
-    let _ = status_text.push_str(form.status.as_str());
-    let lbl_status = create_label(
-        hwnd,
-        h_inst,
-        font,
-        status_text.as_str(),
-        16,
-        224,
-        396,
-        22,
-        ID_STATUS_LABEL,
-    );
+    // Row 7: Language
+    let lbl_lang = create_label(hwnd, h_inst, font, 16, 222, 125, 22, 0);
+    let cb_lang = create_combo(hwnd, h_inst, font, 148, 219, 264, 100, ID_LANG_COMBO);
+    for &lang_name in &LANG_LABELS {
+        combo_add_str(cb_lang, lang_name);
+    }
+    combo_set_cursel(cb_lang, lang_to_index(form.cfg.lang));
 
-    // Row 8: Action buttons
-    create_button(hwnd, h_inst, font, "Next Now", 16, 260, 120, 32, BS_PUSHBUTTON, ID_BTN_NEXT);
-    create_button(
+    // Row 8: Status bar
+    let lbl_status = create_label(hwnd, h_inst, font, 16, 258, 396, 22, ID_STATUS_LABEL);
+
+    // Row 9: Action buttons
+    let btn_next = create_button(
         hwnd,
         h_inst,
         font,
-        "Open Folder",
+        16,
+        294,
+        120,
+        32,
+        BS_PUSHBUTTON,
+        ID_BTN_NEXT,
+    );
+    let btn_folder = create_button(
+        hwnd,
+        h_inst,
+        font,
         154,
-        260,
+        294,
         120,
         32,
         BS_PUSHBUTTON,
         ID_BTN_FOLDER,
     );
-    create_button(
+    let btn_save = create_button(
         hwnd,
         h_inst,
         font,
-        "Save && Hide",
         292,
-        260,
+        294,
         120,
         32,
         BS_DEFPUSHBUTTON,
         ID_BTN_SAVE,
     );
 
+    let init_mode = mode_to_index(form.cfg.mode);
+    let init_res = resolution_to_index(form.cfg.resolution.as_str());
+    let init_style = style_to_index(form.cfg.style);
     let data = Box::new(ControlWindowData {
         form,
+        hwnd,
+        lbl_mode,
+        lbl_cat_user,
+        lbl_res,
+        lbl_style,
+        lbl_interval,
+        lbl_system,
+        lbl_lang,
         cb_mode,
         cb_category,
         ed_user,
@@ -543,8 +546,13 @@ pub fn run_control_window(form: FormState) -> bool {
         ed_interval,
         chk_auto,
         chk_autostart,
+        cb_lang,
         lbl_status,
+        btn_next,
+        btn_folder,
+        btn_save,
     });
+    apply_language_win32(&data, init_mode, init_res, init_style);
     sync_secondary_control(&data);
 
     let data_ptr = Box::into_raw(data);
@@ -594,6 +602,23 @@ unsafe extern "system" fn control_wnd_proc(
                     let sel = combo_get_cursel(data.cb_mode);
                     data.form.cfg.mode = index_to_mode(sel);
                     sync_secondary_control(data);
+                } else if ctrl_id == ID_LANG_COMBO && notify_code == CBN_SELCHANGE {
+                    let prev_ready = ui_strings(data.form.cfg.lang).status_ready;
+                    let sel = combo_get_cursel(data.cb_lang);
+                    data.form.cfg.lang = index_to_lang(sel);
+                    if data.form.status.as_str() == prev_ready {
+                        data.form.status.clear();
+                        let _ = data
+                            .form
+                            .status
+                            .push_str(ui_strings(data.form.cfg.lang).status_ready);
+                    }
+                    apply_language_win32(
+                        data,
+                        combo_get_cursel(data.cb_mode),
+                        combo_get_cursel(data.cb_res),
+                        combo_get_cursel(data.cb_style),
+                    );
                 } else if ctrl_id == ID_BTN_NEXT {
                     read_controls_into_form(data);
                     data.form.action_next_now();
@@ -704,17 +729,81 @@ fn read_controls_into_form(data: &mut ControlWindowData) {
 
     data.form.cfg.auto_change = get_checkbox(data.chk_auto);
     data.form.cfg.autostart = get_checkbox(data.chk_autostart);
+    data.form.cfg.lang = index_to_lang(combo_get_cursel(data.cb_lang));
+}
+
+fn apply_language_win32(
+    data: &ControlWindowData,
+    mode_sel: usize,
+    res_sel: usize,
+    style_sel: usize,
+) {
+    let s = ui_strings(data.form.cfg.lang);
+    let pairs: [(Hwnd, &str); 13] = [
+        (data.hwnd, s.title),
+        (data.lbl_mode, s.lbl_mode),
+        (data.lbl_cat_user, s.lbl_cat_user),
+        (data.lbl_res, s.lbl_resolution),
+        (data.lbl_style, s.lbl_style),
+        (data.lbl_interval, s.lbl_interval),
+        (data.lbl_system, s.lbl_system),
+        (data.lbl_lang, s.lbl_lang),
+        (data.chk_auto, s.chk_auto),
+        (data.chk_autostart, s.chk_autostart),
+        (data.btn_next, s.btn_next),
+        (data.btn_folder, s.btn_folder),
+        (data.btn_save, s.btn_save),
+    ];
+    for (hwnd, text) in pairs {
+        set_window_str(hwnd, text);
+    }
+
+    combo_reset(data.cb_mode);
+    for &label in &s.modes {
+        combo_add_str(data.cb_mode, label);
+    }
+    combo_set_cursel(data.cb_mode, mode_sel);
+
+    populate_resolution_combo(
+        data.cb_res,
+        data.form.cfg.lang,
+        data.form.detected_res.as_str(),
+        res_sel,
+    );
+
+    combo_reset(data.cb_style);
+    for &st in &s.styles {
+        combo_add_str(data.cb_style, st);
+    }
+    combo_set_cursel(data.cb_style, style_sel);
+
+    update_status_label(data);
+}
+
+fn populate_resolution_combo(cb: Hwnd, lang: Language, detected: &str, selected: usize) {
+    combo_reset(cb);
+    let mut auto_lbl = StackBuf::<48>::new();
+    format_auto_resolution_label(lang, detected, &mut auto_lbl);
+    combo_add_str(cb, auto_lbl.as_str());
+    for &preset in &RESOLUTION_PRESETS[1..] {
+        combo_add_str(cb, preset);
+    }
+    combo_set_cursel(cb, selected);
+}
+
+fn set_window_str(hwnd: Hwnd, text: &str) {
+    let wide = encode_utf16_nul::<288>(text);
+    // SAFETY: `hwnd` is a valid Win32 control/window handle; `wide` is NUL-terminated UTF-16.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, wide.as_ptr());
+    }
 }
 
 fn update_status_label(data: &ControlWindowData) {
     let mut line = StackBuf::<280>::new();
-    let _ = line.push_str("Status: ");
+    let _ = line.push_str(ui_strings(data.form.cfg.lang).status_prefix);
     let _ = line.push_str(data.form.status.as_str());
-    let wide = encode_utf16_nul::<288>(line.as_str());
-    // SAFETY: `lbl_status` is a valid STATIC HWND; `wide` is NUL-terminated UTF-16.
-    unsafe {
-        let _ = SetWindowTextW(data.lbl_status, wide.as_ptr());
-    }
+    set_window_str(data.lbl_status, line.as_str());
 }
 
 fn enable_dark_titlebar(hwnd: Hwnd) {
@@ -738,11 +827,11 @@ fn enable_dark_titlebar(hwnd: Hwnd) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_label(
     parent: Hwnd,
     h_inst: Hinstance,
     font: Hgdiobj,
-    text: &str,
     x: i32,
     y: i32,
     w: i32,
@@ -755,7 +844,7 @@ fn create_label(
         font,
         0,
         "STATIC",
-        text,
+        "",
         WS_VISIBLE | WS_CHILD | SS_LEFT | SS_ENDELLIPSIS,
         x,
         y,
@@ -825,7 +914,6 @@ fn create_checkbox(
     parent: Hwnd,
     h_inst: Hinstance,
     font: Hgdiobj,
-    text: &str,
     x: i32,
     y: i32,
     w: i32,
@@ -838,7 +926,7 @@ fn create_checkbox(
         font,
         0,
         "BUTTON",
-        text,
+        "",
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
         x,
         y,
@@ -853,7 +941,6 @@ fn create_button(
     parent: Hwnd,
     h_inst: Hinstance,
     font: Hgdiobj,
-    text: &str,
     x: i32,
     y: i32,
     w: i32,
@@ -867,7 +954,7 @@ fn create_button(
         font,
         0,
         "BUTTON",
-        text,
+        "",
         WS_VISIBLE | WS_CHILD | WS_TABSTOP | btn_style,
         x,
         y,
@@ -925,6 +1012,13 @@ fn combo_add_str(cb: Hwnd, text: &str) {
     // SAFETY: `cb` is a valid COMBOBOX HWND and `wide` is NUL-terminated UTF-16.
     unsafe {
         let _ = SendMessageW(cb, CB_ADDSTRING, 0, wide.as_ptr() as isize);
+    }
+}
+
+fn combo_reset(cb: Hwnd) {
+    // SAFETY: `cb` is a valid COMBOBOX HWND.
+    unsafe {
+        let _ = SendMessageW(cb, CB_RESETCONTENT, 0, 0);
     }
 }
 
@@ -986,6 +1080,7 @@ enum TrayCommand {
 
 struct TrayState {
     pending: TrayCommand,
+    lang: Language,
 }
 
 /// Windows System Tray icon owned by the `--daemon` process.
@@ -1000,11 +1095,11 @@ pub struct WindowsTray {
 
 impl WindowsTray {
     /// Creates a hidden tray host window and registers the `Shell_NotifyIconW` icon.
-    pub fn create() -> Option<Self> {
+    pub fn create(lang: Language) -> Option<Self> {
         // SAFETY: `GetModuleHandleW(null)` returns the current executable's HINSTANCE.
         let h_inst = unsafe { GetModuleHandleW(core::ptr::null()) };
         let class_name = encode_utf16_nul::<32>("WallSlidesTrayClass");
-        let title = encode_utf16_nul::<16>("WallSlidesTray");
+        let empty_w: [u16; 1] = [0];
 
         // SAFETY: Valid `WndClassExW` with `tray_wnd_proc`.
         let wc = WndClassExW {
@@ -1030,7 +1125,7 @@ impl WindowsTray {
             CreateWindowExW(
                 0,
                 class_name.as_ptr(),
-                title.as_ptr(),
+                empty_w.as_ptr(),
                 WS_OVERLAPPED,
                 0,
                 0,
@@ -1048,6 +1143,7 @@ impl WindowsTray {
 
         let state_ptr = Box::into_raw(Box::new(TrayState {
             pending: TrayCommand::None,
+            lang,
         }));
         // SAFETY: `hwnd` is valid; `state_ptr` lives until `WindowsTray::drop`.
         unsafe {
@@ -1079,6 +1175,16 @@ impl WindowsTray {
             nid,
             state_ptr,
         })
+    }
+
+    /// Updates the language used for the System Tray context menu after config reload.
+    pub fn set_language(&self, lang: Language) {
+        if !self.state_ptr.is_null() {
+            // SAFETY: `state_ptr` is owned by `WindowsTray` on the single daemon/tray thread.
+            unsafe {
+                (*self.state_ptr).lang = lang;
+            }
+        }
     }
 
     /// Blocks at 0% CPU until an IPC Named Event, a Tray menu action, or `timeout_ms` fires.
@@ -1175,7 +1281,13 @@ unsafe extern "system" fn tray_wnd_proc(
             if mouse_msg == WM_LBUTTONDBLCLK {
                 spawn_self_ui();
             } else if mouse_msg == WM_RBUTTONUP {
-                show_tray_context_menu(hwnd);
+                let lang = if !ptr.is_null() {
+                    // SAFETY: `ptr` is valid while `WindowsTray` is alive.
+                    unsafe { (*ptr).lang }
+                } else {
+                    Language::Vi
+                };
+                show_tray_context_menu(hwnd, lang);
             }
             0
         }
@@ -1217,16 +1329,17 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-fn show_tray_context_menu(hwnd: Hwnd) {
+fn show_tray_context_menu(hwnd: Hwnd, lang: Language) {
+    let s = ui_strings(lang);
     // SAFETY: Standard Win32 popup menu creation, display, and destruction.
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        let item_next = encode_utf16_nul::<32>("Next Wallpaper");
-        let item_settings = encode_utf16_nul::<32>("Settings");
-        let item_exit = encode_utf16_nul::<16>("Exit");
+        let item_next = encode_utf16_nul::<32>(s.tray_next);
+        let item_settings = encode_utf16_nul::<32>(s.tray_settings);
+        let item_exit = encode_utf16_nul::<32>(s.tray_exit);
 
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_NEXT, item_next.as_ptr());
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, item_settings.as_ptr());

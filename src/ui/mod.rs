@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::buf::StackBuf;
 use crate::cache::{Cache, SwitchSource};
 use crate::config::{
-    Config, FeedMode, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WallpaperStyle,
+    Config, FeedMode, Language, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WallpaperStyle,
     default_cache_dir, default_config_path,
 };
 use crate::ipc::{is_daemon_running, signal_next, signal_reload};
@@ -20,11 +20,141 @@ use crate::platform::{NativePlatform, resolve_resolution};
 use crate::rng::Xorshift64;
 use crate::rss::CATEGORIES;
 
-/// Labels displayed in the Mode dropdown.
-pub const MODE_LABELS: [&str; 5] = ["Top", "Latest", "Random", "Category", "Favorites"];
+/// Labels displayed in the Language dropdown.
+pub const LANG_LABELS: [&str; 2] = ["Tiếng Việt", "English"];
 
-/// Labels displayed in the Display Style dropdown.
-pub const STYLE_LABELS: [&str; 4] = ["Fill", "Stretch", "Center", "Tile"];
+/// Static localized UI & System Tray string table (zero heap allocation).
+#[derive(Clone, Copy)]
+pub struct UiStrings {
+    pub title: &'static str,
+    pub lbl_mode: &'static str,
+    pub lbl_cat_user: &'static str,
+    pub lbl_resolution: &'static str,
+    pub lbl_style: &'static str,
+    pub lbl_interval: &'static str,
+    pub lbl_system: &'static str,
+    pub lbl_lang: &'static str,
+    pub chk_auto: &'static str,
+    pub chk_autostart: &'static str,
+    pub status_prefix: &'static str,
+    pub status_ready: &'static str,
+    pub status_signaled: &'static str,
+    pub status_prefetched: &'static str,
+    pub status_downloaded: &'static str,
+    pub status_offline: &'static str,
+    pub status_failed: &'static str,
+    pub btn_next: &'static str,
+    pub btn_folder: &'static str,
+    pub btn_save: &'static str,
+    pub auto_res_prefix: &'static str,
+    pub modes: [&'static str; 5],
+    pub styles: [&'static str; 4],
+    pub tray_next: &'static str,
+    pub tray_settings: &'static str,
+    pub tray_exit: &'static str,
+}
+
+const STRINGS_VI: UiStrings = UiStrings {
+    title: "WallSlides - Điều khiển",
+    lbl_mode: "Chế độ:",
+    lbl_cat_user: "Chuyên mục / User:",
+    lbl_resolution: "Độ phân giải:",
+    lbl_style: "Kiểu hiển thị:",
+    lbl_interval: "Chu kỳ (phút):",
+    lbl_system: "Hệ thống:",
+    lbl_lang: "Ngôn ngữ:",
+    chk_auto: "Tự động đổi",
+    chk_autostart: "Khởi động cùng máy",
+    status_prefix: "Trạng thái: ",
+    status_ready: "Sẵn sàng",
+    status_signaled: "Đã gửi lệnh đổi ảnh tới nền...",
+    status_prefetched: "Đã tải trước",
+    status_downloaded: "Đã tải",
+    status_offline: "Dùng ảnh cache",
+    status_failed: "Đổi ảnh thất bại (kiểm tra mạng/cache)",
+    btn_next: "Đổi ảnh ngay",
+    btn_folder: "Mở thư mục",
+    #[cfg(target_os = "windows")]
+    btn_save: "Lưu && Ẩn",
+    #[cfg(not(target_os = "windows"))]
+    btn_save: "Lưu & Ẩn",
+    auto_res_prefix: "Tự động (",
+    modes: [
+        "Hàng đầu (Top)",
+        "Mới nhất (Latest)",
+        "Ngẫu nhiên (Random)",
+        "Chuyên mục (Category)",
+        "Yêu thích (Favorites)",
+    ],
+    styles: [
+        "Lấp đầy (Fill)",
+        "Kéo giãn (Stretch)",
+        "Căn giữa (Center)",
+        "Lặp ô (Tile)",
+    ],
+    tray_next: "Đổi ảnh ngay",
+    tray_settings: "Cài đặt",
+    tray_exit: "Thoát",
+};
+
+const STRINGS_EN: UiStrings = UiStrings {
+    title: "WallSlides Control",
+    lbl_mode: "Mode:",
+    lbl_cat_user: "Category / User:",
+    lbl_resolution: "Resolution:",
+    lbl_style: "Display Style:",
+    lbl_interval: "Interval (min):",
+    lbl_system: "System:",
+    lbl_lang: "Language:",
+    chk_auto: "Auto change",
+    chk_autostart: "Start with OS",
+    status_prefix: "Status: ",
+    status_ready: "Ready",
+    status_signaled: "Signaled daemon: switching wallpaper...",
+    status_prefetched: "Prefetched",
+    status_downloaded: "Downloaded",
+    status_offline: "Offline fallback",
+    status_failed: "Switch failed (check network or cache)",
+    btn_next: "Next Now",
+    btn_folder: "Open Folder",
+    #[cfg(target_os = "windows")]
+    btn_save: "Save && Hide",
+    #[cfg(not(target_os = "windows"))]
+    btn_save: "Save & Hide",
+    auto_res_prefix: "Auto (",
+    modes: ["Top", "Latest", "Random", "Category", "Favorites"],
+    styles: ["Fill", "Stretch", "Center", "Tile"],
+    tray_next: "Next Wallpaper",
+    tray_settings: "Settings",
+    tray_exit: "Exit",
+};
+
+/// Returns the static UI string table for `lang`.
+#[must_use]
+pub const fn ui_strings(lang: Language) -> &'static UiStrings {
+    match lang {
+        Language::Vi => &STRINGS_VI,
+        Language::En => &STRINGS_EN,
+    }
+}
+
+/// Converts [`Language`] to its index in [`LANG_LABELS`].
+#[must_use]
+pub const fn lang_to_index(lang: Language) -> usize {
+    match lang {
+        Language::Vi => 0,
+        Language::En => 1,
+    }
+}
+
+/// Converts an index in [`LANG_LABELS`] back to [`Language`].
+#[must_use]
+pub const fn index_to_lang(idx: usize) -> Language {
+    match idx {
+        1 => Language::En,
+        _ => Language::Vi,
+    }
+}
 
 /// Standard resolution presets (index 0 represents `"auto"`).
 pub const RESOLUTION_PRESETS: [&str; 6] = [
@@ -123,10 +253,10 @@ pub fn resolution_to_index(resolution: &str) -> usize {
     0
 }
 
-/// Formats `"Auto (<detected>)"` into `out` without `core::fmt`.
-pub fn format_auto_resolution_label(detected: &str, out: &mut StackBuf<48>) {
+/// Formats localized `"Auto (<detected>)"` / `"Tự động (<detected>)"` into `out` without `core::fmt`.
+pub fn format_auto_resolution_label(lang: Language, detected: &str, out: &mut StackBuf<48>) {
     out.clear();
-    let _ = out.push_str("Auto (");
+    let _ = out.push_str(ui_strings(lang).auto_res_prefix);
     let _ = out.push_str(detected);
     let _ = out.push_byte(b')');
 }
@@ -186,7 +316,7 @@ impl FormState {
                 return;
             }
         }
-        let _ = self.status.push_str("Ready");
+        let _ = self.status.push_str(ui_strings(self.cfg.lang).status_ready);
     }
 
     /// Applies interval clamping safely.
@@ -196,9 +326,10 @@ impl FormState {
 
     /// Handles the **Next Now** button: signals daemon via IPC or switches directly if offline/standalone.
     pub fn action_next_now(&mut self) {
+        let s = ui_strings(self.cfg.lang);
         if signal_next() {
             self.status.clear();
-            let _ = self.status.push_str("Signaled daemon: switching wallpaper...");
+            let _ = self.status.push_str(s.status_signaled);
             return;
         }
 
@@ -220,20 +351,20 @@ impl FormState {
                 let _ = self.status.push_str(".jpg (");
                 match res.source {
                     SwitchSource::Prefetched => {
-                        let _ = self.status.push_str("Prefetched");
+                        let _ = self.status.push_str(s.status_prefetched);
                     }
                     SwitchSource::FreshDownload => {
-                        let _ = self.status.push_str("Downloaded");
+                        let _ = self.status.push_str(s.status_downloaded);
                     }
                     SwitchSource::OfflineFallback => {
-                        let _ = self.status.push_str("Offline fallback");
+                        let _ = self.status.push_str(s.status_offline);
                     }
                 }
                 let _ = self.status.push_byte(b')');
             }
             Err(_) => {
                 self.status.clear();
-                let _ = self.status.push_str("Switch failed (check network or cache)");
+                let _ = self.status.push_str(s.status_failed);
             }
         }
     }
@@ -670,8 +801,12 @@ mod tests {
         assert_eq!(resolution_to_index("2560x1440"), 2);
 
         let mut auto_lbl = StackBuf::<48>::new();
-        format_auto_resolution_label("2560x1600", &mut auto_lbl);
+        format_auto_resolution_label(Language::En, "2560x1600", &mut auto_lbl);
         assert_eq!(auto_lbl.as_str(), "Auto (2560x1600)");
+        format_auto_resolution_label(Language::Vi, "2560x1600", &mut auto_lbl);
+        assert_eq!(auto_lbl.as_str(), "Tự động (2560x1600)");
+        assert_eq!(index_to_lang(lang_to_index(Language::Vi)), Language::Vi);
+        assert_eq!(index_to_lang(lang_to_index(Language::En)), Language::En);
 
         let mut entry = StackBuf::<512>::new();
         assert!(build_linux_desktop_entry("/usr/local/bin/wallslides", &mut entry));

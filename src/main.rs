@@ -38,31 +38,14 @@ use rss::{
 
 const VERSION_BANNER: &[u8] = concat!("wallslides ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
 const HELP_TEXT: &[u8] = b"\
-WallSlides - Ultra-lightweight WallpapersWide.com wallpaper changer
-
-USAGE:
-  wallslides [MODE] [OPTIONS]
-
-MODES:
-  --ui                   Open control window (default)
-  --daemon               Run background scheduler without loading GUI libraries
-  --next                 Signal running daemon (or switch immediately if no daemon)
-  --reload               Signal running daemon to reload config.ini
-  --quit                 Signal running daemon to exit cleanly
-  --print-url            Print the resolved RSS feed URL for the active config
-  -h, --help             Print this help message
-  -V, --version          Print version
-
-OPTIONS:
-  --mode <MODE>          top | latest | random | favorites | category
-  --category <NAME>      Category name (e.g. \"Nature\", \"Black and White\")
-  --user <USERNAME>      WallpapersWide username (for favorites mode)
-  --resolution <WxH>     Target resolution (e.g. 1920x1080) or auto
-  --style <STYLE>        fill | stretch | center | tile
-  --interval <MINUTES>   Rotation interval in minutes (1..10080)
-  --page <N>             Starting RSS page number (>= 1)
-  --no-prefetch          Skip post-switch prefetch during standalone --next
-  --out <PATH>           Download .jpg to PATH without changing desktop wallpaper
+WallSlides - WallpapersWide.com wallpaper changer
+Usage: wallslides [MODE] [OPTIONS]
+Modes: --ui | --daemon | --next | --reload | --quit | --print-url | -h | -V
+Options:
+  --mode top|latest|random|favorites|category
+  --category <NAME>  --user <NAME>  --resolution <WxH|auto>
+  --style fill|stretch|center|tile  --interval <1..10080>
+  --page <N>  --no-prefetch  --out <PATH>
 ";
 
 /// Primary CLI execution mode parsed from command-line flags.
@@ -495,10 +478,10 @@ fn run_daemon(cli: &CliArgs) -> ExitCode {
     let mut next_deadline = Instant::now() + interval_duration(cfg.interval_minutes);
 
     #[cfg(target_os = "windows")]
-    let tray = ui::win32_gui::WindowsTray::create();
+    let tray = ui::win32_gui::WindowsTray::create(cfg.lang);
 
     #[cfg(target_os = "linux")]
-    ui::linux_gtk_ffi::spawn_linux_tray_thread();
+    ui::linux_gtk_ffi::spawn_linux_tray_thread(cfg.lang);
 
     loop {
         let timeout_ms = compute_wait_timeout_ms(cfg.auto_change, Instant::now(), next_deadline);
@@ -537,6 +520,10 @@ fn run_daemon(cli: &CliArgs) -> ExitCode {
                     cfg = reloaded;
                 }
                 resolve_resolution(&platform, cfg.resolution.as_str(), &mut resolution);
+                #[cfg(target_os = "windows")]
+                if let Some(ref t) = tray {
+                    t.set_language(cfg.lang);
+                }
 
                 if feed_changed(&prev_cfg, &cfg) {
                     let _ = fs::remove_file(cache.next_path());
@@ -765,21 +752,11 @@ fn run_download_to_out(cli: &CliArgs, dest: &str) -> ExitCode {
 fn write_cache_error(err: CacheError) {
     let msg: &[u8] = match err {
         CacheError::Io => b"wallslides: cache I/O error\n",
-        CacheError::NoOfflineFallback => {
-            b"wallslides: unable to download wallpaper and no cached fallback image found\n"
-        }
-        CacheError::Wallpaper(WallpaperError::InvalidPath) => {
-            b"wallslides: invalid wallpaper file path\n"
-        }
-        CacheError::Wallpaper(WallpaperError::RegistryFailed) => {
-            b"wallslides: failed to update Windows desktop style registry keys\n"
-        }
-        CacheError::Wallpaper(WallpaperError::ApplyFailed) => {
-            b"wallslides: OS failed to apply desktop wallpaper\n"
-        }
-        CacheError::Wallpaper(WallpaperError::CommandFailed) => {
-            b"wallslides: desktop wallpaper command failed\n"
-        }
+        CacheError::NoOfflineFallback => b"wallslides: download failed and no cached image\n",
+        CacheError::Wallpaper(WallpaperError::InvalidPath) => b"wallslides: invalid path\n",
+        CacheError::Wallpaper(WallpaperError::RegistryFailed) => b"wallslides: registry error\n",
+        CacheError::Wallpaper(WallpaperError::ApplyFailed) => b"wallslides: apply failed\n",
+        CacheError::Wallpaper(WallpaperError::CommandFailed) => b"wallslides: command failed\n",
     };
     write_stderr(msg);
 }
@@ -789,46 +766,29 @@ fn write_http_error(context: &[u8], err: HttpError) {
     let _ = buf.push_str("wallslides: ");
     let _ = buf.push_bytes(context);
     let _ = buf.push_str(": ");
-    match err {
-        HttpError::InvalidUrl => {
-            let _ = buf.push_str("invalid URL");
-        }
-        HttpError::LibraryLoadFailed => {
-            let _ = buf.push_str("failed to load OS HTTP library");
-        }
-        HttpError::InitFailed => {
-            let _ = buf.push_str("HTTP client initialization failed");
-        }
-        HttpError::ConnectFailed => {
-            let _ = buf.push_str("connection failed");
-        }
-        HttpError::RequestFailed => {
-            let _ = buf.push_str("HTTP request failed");
-        }
-        HttpError::ResponseReadFailed => {
-            let _ = buf.push_str("failed to read HTTP response");
-        }
-        HttpError::ResponseTooLarge => {
-            let _ = buf.push_str("response exceeds size limit");
-        }
+    let detail = match err {
+        HttpError::InvalidUrl => "invalid URL",
+        HttpError::LibraryLoadFailed => "missing HTTP lib",
+        HttpError::InitFailed => "init failed",
+        HttpError::ConnectFailed => "connect failed",
+        HttpError::RequestFailed => "request failed",
+        HttpError::ResponseReadFailed => "read failed",
+        HttpError::ResponseTooLarge => "too large",
         HttpError::HttpStatus(code) => {
-            let _ = buf.push_str("HTTP status ");
+            let _ = buf.push_str("HTTP ");
             let _ = buf.push_u32(u32::from(code));
+            ""
         }
         HttpError::RateLimited(msg) => {
             let _ = buf.push_str("DSMsg=");
             let _ = buf.push_str(msg.as_str());
+            ""
         }
-        HttpError::InvalidContentType => {
-            let _ = buf.push_str("unexpected Content-Type (expected image/jpeg)");
-        }
-        HttpError::EmptyContent => {
-            let _ = buf.push_str("empty response body");
-        }
-        HttpError::InvalidJpeg => {
-            let _ = buf.push_str("response body is not a valid JPEG");
-        }
-    }
+        HttpError::InvalidContentType => "not image/jpeg",
+        HttpError::EmptyContent => "empty body",
+        HttpError::InvalidJpeg => "invalid JPEG",
+    };
+    let _ = buf.push_str(detail);
     let _ = buf.push_byte(b'\n');
     write_stderr(buf.as_bytes());
 }

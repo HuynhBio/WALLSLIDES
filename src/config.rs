@@ -97,6 +97,37 @@ impl WallpaperStyle {
     }
 }
 
+/// UI and System Tray display language.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Language {
+    Vi,
+    En,
+}
+
+impl Language {
+    /// Returns the canonical lowercase INI/CLI language code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vi => "vi",
+            Self::En => "en",
+        }
+    }
+
+    /// Parses an ASCII case-insensitive language code (`vi` or `en`).
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        if bytes.eq_ignore_ascii_case(b"vi") || bytes.eq_ignore_ascii_case(b"vn") {
+            Some(Self::Vi)
+        } else if bytes.eq_ignore_ascii_case(b"en") {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+}
+
 /// Errors returned while loading or saving `config.ini`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -125,6 +156,7 @@ pub struct Config {
     pub autostart: bool,
     pub page: u32,
     pub dsid: StackBuf<32>,
+    pub lang: Language,
 }
 
 impl Default for Config {
@@ -144,6 +176,7 @@ impl Default for Config {
             autostart: false,
             page: 1,
             dsid: StackBuf::new(),
+            lang: Language::Vi,
         }
     }
 }
@@ -245,6 +278,10 @@ impl Config {
                 && let Ok(buf) = StackBuf::<32>::from_str_checked(s)
             {
                 cfg.dsid = buf;
+            } else if key.eq_ignore_ascii_case(b"lang")
+                && let Some(l) = Language::parse(val)
+            {
+                cfg.lang = l;
             }
         }
         cfg
@@ -263,6 +300,7 @@ impl Config {
         write_kv_bool(out, "autostart", self.autostart)?;
         write_kv_u32(out, "page", self.page)?;
         write_kv_str(out, "dsid", self.dsid.as_str())?;
+        write_kv_str(out, "lang", self.lang.as_str())?;
         Ok(())
     }
 
@@ -472,6 +510,7 @@ mod tests {
             autostart = true\r\n\
             page = 4\r\n\
             dsid = 0123456789abcdef0123456789abcdef\r\n\
+            lang = en\r\n\
             unknown_key = ignored\r\n";
 
         let parsed = Config::parse(raw);
@@ -485,6 +524,7 @@ mod tests {
         assert!(parsed.autostart);
         assert_eq!(parsed.page, 4);
         assert_eq!(parsed.dsid.as_str(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(parsed.lang, Language::En);
 
         let mut serialized = StackBuf::<1024>::new();
         parsed.serialize(&mut serialized).unwrap();
