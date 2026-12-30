@@ -28,7 +28,10 @@ fi
 if ! rustup toolchain list | grep -q "^${TOOLCHAIN}"; then
     echo "Installing Rust ${TOOLCHAIN} toolchain with rust-src..."
     rustup toolchain install "${TOOLCHAIN}" --component rust-src
-elif ! rustup component list --toolchain "${TOOLCHAIN}" --installed | grep -q "^rust-src"; then
+fi
+
+SYSROOT="$(rustup run "${TOOLCHAIN}" rustc --print sysroot)"
+if [ ! -f "${SYSROOT}/lib/rustlib/src/rust/library/Cargo.lock" ]; then
     echo "Installing rust-src component for ${TOOLCHAIN}..."
     rustup component add rust-src --toolchain "${TOOLCHAIN}"
 fi
