@@ -15,7 +15,7 @@ use crate::config::{
     Config, FeedMode, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES, WallpaperStyle,
     default_cache_dir, default_config_path,
 };
-use crate::ipc::{signal_next, signal_reload};
+use crate::ipc::{is_daemon_running, signal_next, signal_reload};
 use crate::platform::{NativePlatform, resolve_resolution};
 use crate::rng::Xorshift64;
 use crate::rss::CATEGORIES;
@@ -245,20 +245,45 @@ impl FormState {
     }
 
     /// Handles the **Save & Hide** button: persists `config.ini`, updates OS autostart,
-    /// and notifies any running daemon to hot-reload.
+    /// and notifies any running daemon to hot-reload (starting daemon + tray if not running).
     pub fn action_save_and_hide(&mut self) -> bool {
         let saved = match self.cfg_path.as_deref() {
             Some(p) => self.cfg.save_to_path(p).is_ok(),
             None => false,
         };
         let _ = sync_autostart(self.cfg.autostart);
-        let _ = signal_reload();
+        if !signal_reload() {
+            ensure_daemon_running();
+        }
         saved
+    }
+}
+
+/// Ensures the background daemon (and Windows System Tray) is running.
+pub fn ensure_daemon_running() {
+    if is_daemon_running() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        spawn_self_with_arg("--daemon", 0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("--daemon")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 }
 
 /// Opens the native Control Window UI for the current operating system.
 pub fn run_control_window() -> bool {
+    ensure_daemon_running();
     let state = FormState::load();
     #[cfg(target_os = "windows")]
     {
@@ -279,9 +304,25 @@ pub fn run_control_window() -> bool {
 /// (avoids pulling `std::process::Command` and `BTreeMap` into the Windows binary).
 #[cfg(target_os = "windows")]
 pub fn spawn_self_ui() {
-    use core::ffi::c_void;
+    spawn_self_with_arg("--ui", 1);
+}
 
-    const SW_SHOWNORMAL: i32 = 1;
+/// Spawns a separate short-lived `<self> --ui` process on Linux (used by the Linux System Tray).
+#[cfg(target_os = "linux")]
+pub fn spawn_self_ui() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--ui")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_self_with_arg(arg: &str, show_cmd: i32) {
+    use core::ffi::c_void;
 
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -299,7 +340,7 @@ pub fn spawn_self_ui() {
         return;
     };
     let verb = encode_utf16_nul::<8>("open");
-    let params = encode_utf16_nul::<8>("--ui");
+    let params = encode_utf16_nul::<16>(arg);
     // SAFETY: `verb`, `exe_wide`, and `params` are NUL-terminated UTF-16 stack arrays.
     unsafe {
         let _ = ShellExecuteW(
@@ -308,7 +349,7 @@ pub fn spawn_self_ui() {
             exe_wide.as_ptr(),
             params.as_ptr(),
             core::ptr::null(),
-            SW_SHOWNORMAL,
+            show_cmd,
         );
     }
 }
@@ -337,7 +378,7 @@ fn current_exe_wide() -> Option<([u16; 512], usize)> {
 #[allow(dead_code)] // Used on Linux autostart and cross-platform unit tests
 pub fn build_linux_desktop_entry(exe_path: &str, out: &mut StackBuf<512>) -> bool {
     out.clear();
-    out.push_str("[Desktop Entry]\nType=Application\nName=WallSlides\nExec=\"")
+    out.push_str("[Desktop Entry]\nType=Application\nName=WallSlides\nIcon=wallslides\nExec=\"")
         .is_ok()
         && out.push_str(exe_path).is_ok()
         && out

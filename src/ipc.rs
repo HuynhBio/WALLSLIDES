@@ -34,6 +34,12 @@ pub enum IpcError {
     WaitFailed,
 }
 
+/// Returns `true` if a daemon instance is currently running.
+#[must_use]
+pub fn is_daemon_running() -> bool {
+    imp::is_running()
+}
+
 /// Sends a reload-config signal to the running daemon (`true` if delivered).
 #[must_use]
 pub fn signal_reload() -> bool {
@@ -222,6 +228,19 @@ mod imp {
                 }
             }
         }
+    }
+
+    pub fn is_running() -> bool {
+        let Some(name) = encode_event_name(DEFAULT_PREFIX, "Reload") else {
+            return false;
+        };
+        // SAFETY: `name` is NUL-terminated UTF-16.
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        if raw.is_null() {
+            return false;
+        }
+        drop(EventHandle(raw));
+        true
     }
 
     pub fn send_signal(sig: IpcSignal) -> bool {
@@ -478,6 +497,14 @@ mod imp {
         if pid > 1 { Some(pid) } else { None }
     }
 
+    pub fn is_running() -> bool {
+        let Some(pid) = read_pid(Path::new(DEFAULT_PID_PATH)) else {
+            return false;
+        };
+        // SAFETY: `kill(pid, 0)` checks process liveness without delivering a signal.
+        unsafe { kill(pid, 0) == 0 }
+    }
+
     pub fn send_signal(sig: IpcSignal) -> bool {
         send_signal_at(Path::new(DEFAULT_PID_PATH), sig)
     }
@@ -512,6 +539,10 @@ mod imp {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             Ok(IpcEvent::Timeout)
         }
+    }
+
+    pub fn is_running() -> bool {
+        false
     }
 
     pub fn send_signal(_sig: IpcSignal) -> bool {

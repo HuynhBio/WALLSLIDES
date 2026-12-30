@@ -1,5 +1,9 @@
 //! WallSlides — ultra-lightweight cross-platform WallpapersWide.com wallpaper changer.
 
+// Prevent Windows from spawning a console window when launched from Explorer, tray, or autostart,
+// while keeping `cargo test` on the console subsystem.
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod buf;
 mod cache;
 mod config;
@@ -493,6 +497,9 @@ fn run_daemon(cli: &CliArgs) -> ExitCode {
     #[cfg(target_os = "windows")]
     let tray = ui::win32_gui::WindowsTray::create();
 
+    #[cfg(target_os = "linux")]
+    ui::linux_gtk_ffi::spawn_linux_tray_thread();
+
     loop {
         let timeout_ms = compute_wait_timeout_ms(cfg.auto_change, Instant::now(), next_deadline);
         let event = {
@@ -839,12 +846,17 @@ fn write_cli_error(err: CliError) {
 #[cfg(target_os = "windows")]
 mod os_io {
     use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
     const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const ATTACH_PARENT_PROCESS: u32 = (-1i32) as u32;
+
+    static ATTACHED_CONSOLE: AtomicBool = AtomicBool::new(false);
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
         fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
         fn WriteFile(
             h_file: *mut c_void,
@@ -864,9 +876,18 @@ mod os_io {
     }
 
     fn write_std_handle(std_handle: u32, mut bytes: &[u8]) {
-        // SAFETY: `GetStdHandle` is safe to call with standard handle constants.
-        let handle = unsafe { GetStdHandle(std_handle) };
         let invalid = (-1isize) as *mut c_void;
+        // SAFETY: `GetStdHandle` is safe to call with standard handle constants.
+        let mut handle = unsafe { GetStdHandle(std_handle) };
+        if (handle.is_null() || handle == invalid)
+            && !ATTACHED_CONSOLE.swap(true, Ordering::AcqRel)
+        {
+            // SAFETY: Attaches to parent terminal only if one exists; never creates a new console.
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+                handle = GetStdHandle(std_handle);
+            }
+        }
         if handle.is_null() || handle == invalid {
             return;
         }

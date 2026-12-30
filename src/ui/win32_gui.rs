@@ -7,9 +7,9 @@ use crate::ipc::IpcEvent;
 use crate::rss::CATEGORIES;
 use crate::ui::{
     FormState, MODE_LABELS, RESOLUTION_PRESETS, STYLE_LABELS, SecondaryFieldKind,
-    category_to_index, encode_utf16_nul, format_auto_resolution_label, index_to_mode,
-    index_to_style, mode_to_index, resolution_to_index, secondary_field_kind, spawn_self_ui,
-    style_to_index,
+    category_to_index, encode_utf16_nul, ensure_daemon_running, format_auto_resolution_label,
+    index_to_mode, index_to_style, mode_to_index, resolution_to_index, secondary_field_kind,
+    spawn_self_ui, style_to_index,
 };
 
 type Hwnd = *mut c_void;
@@ -52,14 +52,20 @@ const SS_ENDELLIPSIS: u32 = 0x4000;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
 const WM_SETFONT: u32 = 0x0030;
 const WM_COMMAND: u32 = 0x0111;
+const WM_SYSCOMMAND: u32 = 0x0112;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
+const WM_APP_FORCE_CLOSE: u32 = WM_USER + 2;
+
+const SC_MINIMIZE: usize = 0xF020;
 
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
@@ -75,6 +81,10 @@ const GWLP_USERDATA: i32 = -21;
 
 const IDI_APPLICATION: Lpcwstr = 32_512usize as Lpcwstr;
 const IDC_ARROW: Lpcwstr = 32_512usize as Lpcwstr;
+const IDI_WALLSLIDES: Lpcwstr = 1usize as Lpcwstr;
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTCOLOR: u32 = 0x0000;
+const LR_SHARED: u32 = 0x8000;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
@@ -258,11 +268,21 @@ unsafe extern "system" {
     fn TranslateMessage(lp_msg: *const Msg) -> Bool;
     fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> Bool;
+    fn FindWindowW(lp_class_name: Lpcwstr, lp_window_name: Lpcwstr) -> Hwnd;
     fn SetWindowTextW(hwnd: Hwnd, lp_string: Lpcwstr) -> Bool;
     fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
     fn LoadIconW(h_instance: Hinstance, lp_icon_name: Lpcwstr) -> Hicon;
+    fn LoadImageW(
+        h_inst: Hinstance,
+        name: Lpcwstr,
+        image_type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> Hicon;
     fn LoadCursorW(h_instance: Hinstance, lp_cursor_name: Lpcwstr) -> Hcursor;
     fn CreatePopupMenu() -> Hmenu;
     fn AppendMenuW(h_menu: Hmenu, u_flags: u32, u_id_new_item: usize, lp_new_item: Lpcwstr) -> Bool;
@@ -302,12 +322,24 @@ struct ControlWindowData {
 
 /// Runs the native Win32 Control Window (~420x340) and returns when closed.
 pub fn run_control_window(form: FormState) -> bool {
+    let class_name = encode_utf16_nul::<32>("WallSlidesControlClass");
+    // Focus existing Control Window if already open instead of creating duplicates.
+    // SAFETY: `class_name` is NUL-terminated UTF-16.
+    let existing = unsafe { FindWindowW(class_name.as_ptr(), core::ptr::null()) };
+    if !existing.is_null() {
+        // SAFETY: `existing` is an existing top-level WallSlides Control HWND.
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+        }
+        return true;
+    }
+
     // SAFETY: `GetModuleHandleW(null)` returns the current executable's HINSTANCE.
     let h_inst = unsafe { GetModuleHandleW(core::ptr::null()) };
-    let class_name = encode_utf16_nul::<32>("WallSlidesControlClass");
     let title = encode_utf16_nul::<32>("WallSlides Control");
 
-    // SAFETY: Registering a window class with a valid `WndProc` and standard system icon/cursor.
+    // SAFETY: Registering a window class with a valid `WndProc` and embedded app icon.
     let wc = WndClassExW {
         cb_size: core::mem::size_of::<WndClassExW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -315,12 +347,12 @@ pub fn run_control_window(form: FormState) -> bool {
         cb_cls_extra: 0,
         cb_wnd_extra: 0,
         h_instance: h_inst,
-        h_icon: unsafe { LoadIconW(core::ptr::null_mut(), IDI_APPLICATION) },
+        h_icon: load_app_icon(h_inst, 32),
         h_cursor: unsafe { LoadCursorW(core::ptr::null_mut(), IDC_ARROW) },
         hbr_background: (COLOR_BTNFACE + 1) as Hbrush,
         lpsz_menu_name: core::ptr::null(),
         lpsz_class_name: class_name.as_ptr(),
-        h_icon_sm: core::ptr::null_mut(),
+        h_icon_sm: load_app_icon(h_inst, 16),
     };
     unsafe {
         let _ = RegisterClassExW(&wc);
@@ -576,6 +608,32 @@ unsafe extern "system" fn control_wnd_proc(
                         let _ = DestroyWindow(hwnd);
                     }
                 }
+            }
+            0
+        }
+        WM_SYSCOMMAND if (w_param & 0xFFF0) == SC_MINIMIZE => {
+            // Minimizing hides the window to the System Tray and releases GUI RAM.
+            ensure_daemon_running();
+            // SAFETY: Destroying the window exits the short-lived UI process cleanly.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            // Closing [X] sends the app to the System Tray (daemon stays active).
+            ensure_daemon_running();
+            // SAFETY: Destroying the window exits the short-lived UI process cleanly.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_APP_FORCE_CLOSE => {
+            // Sent by Tray -> Exit so the Control Window closes without restarting daemon.
+            // SAFETY: Destroying the window exits the short-lived UI process cleanly.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
             }
             0
         }
@@ -1001,8 +1059,7 @@ impl WindowsTray {
         nid.u_id = 1;
         nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.u_callback_message = WM_TRAYICON;
-        // SAFETY: Standard system icon constant.
-        nid.h_icon = unsafe { LoadIconW(core::ptr::null_mut(), IDI_APPLICATION) };
+        nid.h_icon = load_app_icon(h_inst, 16);
         let tip = encode_utf16_nul::<128>("WallSlides");
         nid.sz_tip = tip;
 
@@ -1137,6 +1194,14 @@ unsafe extern "system" fn tray_wnd_proc(
                     spawn_self_ui();
                 }
                 ID_TRAY_EXIT => {
+                    let ui_class = encode_utf16_nul::<32>("WallSlidesControlClass");
+                    // SAFETY: Closes any open Control Window without re-spawning the daemon.
+                    let ui_hwnd = unsafe { FindWindowW(ui_class.as_ptr(), core::ptr::null()) };
+                    if !ui_hwnd.is_null() {
+                        unsafe {
+                            let _ = PostMessageW(ui_hwnd, WM_APP_FORCE_CLOSE, 0, 0);
+                        }
+                    }
                     if !ptr.is_null() {
                         // SAFETY: `ptr` is valid while `WindowsTray` is alive.
                         unsafe {
@@ -1181,6 +1246,26 @@ fn show_tray_context_menu(hwnd: Hwnd) {
             core::ptr::null(),
         );
         let _ = DestroyMenu(menu);
+    }
+}
+
+fn load_app_icon(h_inst: Hinstance, size: i32) -> Hicon {
+    // SAFETY: Loads embedded RT_GROUP_ICON #1 if present, else falls back to system icon.
+    let icon = unsafe {
+        LoadImageW(
+            h_inst,
+            IDI_WALLSLIDES,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+    };
+    if !icon.is_null() {
+        icon
+    } else {
+        // SAFETY: Standard system application icon constant.
+        unsafe { LoadIconW(core::ptr::null_mut(), IDI_APPLICATION) }
     }
 }
 

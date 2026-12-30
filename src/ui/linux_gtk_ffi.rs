@@ -1,24 +1,46 @@
-//! Linux Control Window (~420x340) via dynamic `dlopen("libgtk-3.so.0")` FFI (zero external crates).
+//! Linux Control Window (~420x340) and System Tray via dynamic `dlopen` FFI (zero external crates).
 //!
-//! Loaded ONLY when `--ui` (or default interactive mode) runs — never loaded in `--daemon` mode.
+//! - Control Window: dynamically loads `libgtk-3.so.0`; Minimize (`GDK_WINDOW_STATE_ICONIFIED`)
+//!   and Close (`delete-event`) hide to the System Tray and exit the short-lived UI process.
+//! - System Tray: dynamically loads `libayatana-appindicator3.so.1` (or `libappindicator3.so.1`)
+//!   for modern Wayland/GNOME/KDE/XFCE trays, falling back to GTK3 `GtkStatusIcon` on X11,
+//!   or silently skipping on headless systems with no display.
 
 use core::ffi::{CStr, c_char, c_double, c_int, c_uint, c_void};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use crate::buf::StackBuf;
+/// Embedded vector application icon installed once to hicolor theme on Linux.
+const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/wallslides.svg");
+
+use crate::buf::{StackBuf, parse_u32_ascii};
 use crate::config::{MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES};
+use crate::ipc::{signal_next, signal_quit};
 use crate::rss::CATEGORIES;
 use crate::ui::{
     FormState, MODE_LABELS, RESOLUTION_PRESETS, STYLE_LABELS, SecondaryFieldKind,
-    category_to_index, format_auto_resolution_label, index_to_mode, index_to_style, mode_to_index,
-    resolution_to_index, secondary_field_kind, style_to_index,
+    category_to_index, ensure_daemon_running, format_auto_resolution_label, index_to_mode,
+    index_to_style, mode_to_index, resolution_to_index, secondary_field_kind, spawn_self_ui,
+    style_to_index,
 };
 
 const RTLD_LAZY: c_int = 1;
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ALIGN_START: c_int = 1;
+const GDK_WINDOW_STATE_ICONIFIED: u32 = 1 << 1;
+
+const APP_INDICATOR_CATEGORY_APPLICATION_STATUS: c_int = 0;
+const APP_INDICATOR_STATUS_ACTIVE: c_int = 1;
+
+const SIGTERM: c_int = 15;
+const UI_PID_PATH: &str = "/tmp/wallslides-ui.pid";
 
 const LIBGTK_CANDIDATES: [&CStr; 2] = [c"libgtk-3.so.0", c"libgtk-3.so"];
+const LIBAPPINDICATOR_CANDIDATES: [&CStr; 2] = [
+    c"libayatana-appindicator3.so.1",
+    c"libappindicator3.so.1",
+];
 
 #[link(name = "dl")]
 unsafe extern "C" {
@@ -27,11 +49,27 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
-type GtkInitFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char);
+unsafe extern "C" {
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+}
+
+/// Exact `GdkEventWindowState` layout from `<gdk/gdkevents.h>`.
+#[repr(C)]
+struct GdkEventWindowState {
+    event_type: c_int,
+    window: *mut c_void,
+    send_event: i8,
+    changed_mask: u32,
+    new_window_state: u32,
+}
+
+type GtkInitCheckFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int;
 type GtkWindowNewFn = unsafe extern "C" fn(c_int) -> *mut c_void;
 type GtkWindowSetTitleFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type GtkWindowSetDefaultSizeFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
 type GtkWindowSetResizableFn = unsafe extern "C" fn(*mut c_void, c_int);
+type GtkWindowSetIconFromFileFn =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void) -> c_int;
 type GtkContainerSetBorderWidthFn = unsafe extern "C" fn(*mut c_void, c_uint);
 type GtkContainerAddFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type GtkGridNewFn = unsafe extern "C" fn() -> *mut c_void;
@@ -68,13 +106,32 @@ type GSignalConnectDataFn = unsafe extern "C" fn(
 type GtkWidgetVoidFn = unsafe extern "C" fn(*mut c_void);
 type GtkMainFn = unsafe extern "C" fn();
 
+// Tray menu & StatusIcon symbols (inside libgtk-3.so.0).
+type GtkMenuNewFn = unsafe extern "C" fn() -> *mut c_void;
+type GtkMenuItemNewWithLabelFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type GtkSeparatorMenuItemNewFn = unsafe extern "C" fn() -> *mut c_void;
+type GtkMenuShellAppendFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type GtkMenuPopupAtPointerFn = unsafe extern "C" fn(*mut c_void, *const c_void);
+type GtkStatusIconNewFromIconNameFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type GtkStatusIconNewFromFileFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type GtkStatusIconSetTooltipTextFn = unsafe extern "C" fn(*mut c_void, *const c_char);
+type GtkStatusIconSetVisibleFn = unsafe extern "C" fn(*mut c_void, c_int);
+
+// Optional Ayatana / Ubuntu AppIndicator3 symbols.
+type AppIndicatorNewFn = unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> *mut c_void;
+type AppIndicatorSetIconThemePathFn = unsafe extern "C" fn(*mut c_void, *const c_char);
+type AppIndicatorSetStatusFn = unsafe extern "C" fn(*mut c_void, c_int);
+type AppIndicatorSetTitleFn = unsafe extern "C" fn(*mut c_void, *const c_char);
+type AppIndicatorSetMenuFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
 struct GtkLib {
     handle: *mut c_void,
-    gtk_init: GtkInitFn,
+    gtk_init_check: GtkInitCheckFn,
     gtk_window_new: GtkWindowNewFn,
     gtk_window_set_title: GtkWindowSetTitleFn,
     gtk_window_set_default_size: GtkWindowSetDefaultSizeFn,
     gtk_window_set_resizable: GtkWindowSetResizableFn,
+    gtk_window_set_icon_from_file: Option<GtkWindowSetIconFromFileFn>,
     gtk_container_set_border_width: GtkContainerSetBorderWidthFn,
     gtk_container_add: GtkContainerAddFn,
     gtk_grid_new: GtkGridNewFn,
@@ -108,6 +165,15 @@ struct GtkLib {
     gtk_widget_destroy: GtkWidgetVoidFn,
     gtk_main: GtkMainFn,
     gtk_main_quit: GtkMainFn,
+    gtk_menu_new: GtkMenuNewFn,
+    gtk_menu_item_new_with_label: GtkMenuItemNewWithLabelFn,
+    gtk_separator_menu_item_new: GtkSeparatorMenuItemNewFn,
+    gtk_menu_shell_append: GtkMenuShellAppendFn,
+    gtk_menu_popup_at_pointer: Option<GtkMenuPopupAtPointerFn>,
+    gtk_status_icon_new_from_icon_name: Option<GtkStatusIconNewFromIconNameFn>,
+    gtk_status_icon_new_from_file: Option<GtkStatusIconNewFromFileFn>,
+    gtk_status_icon_set_tooltip_text: Option<GtkStatusIconSetTooltipTextFn>,
+    gtk_status_icon_set_visible: Option<GtkStatusIconSetVisibleFn>,
 }
 
 impl GtkLib {
@@ -129,11 +195,15 @@ impl GtkLib {
         let loaded = unsafe {
             Some(Self {
                 handle,
-                gtk_init: load_sym(handle, c"gtk_init")?,
+                gtk_init_check: load_sym(handle, c"gtk_init_check")?,
                 gtk_window_new: load_sym(handle, c"gtk_window_new")?,
                 gtk_window_set_title: load_sym(handle, c"gtk_window_set_title")?,
                 gtk_window_set_default_size: load_sym(handle, c"gtk_window_set_default_size")?,
                 gtk_window_set_resizable: load_sym(handle, c"gtk_window_set_resizable")?,
+                gtk_window_set_icon_from_file: load_sym(
+                    handle,
+                    c"gtk_window_set_icon_from_file",
+                ),
                 gtk_container_set_border_width: load_sym(
                     handle,
                     c"gtk_container_set_border_width",
@@ -182,6 +252,21 @@ impl GtkLib {
                 gtk_widget_destroy: load_sym(handle, c"gtk_widget_destroy")?,
                 gtk_main: load_sym(handle, c"gtk_main")?,
                 gtk_main_quit: load_sym(handle, c"gtk_main_quit")?,
+                gtk_menu_new: load_sym(handle, c"gtk_menu_new")?,
+                gtk_menu_item_new_with_label: load_sym(handle, c"gtk_menu_item_new_with_label")?,
+                gtk_separator_menu_item_new: load_sym(handle, c"gtk_separator_menu_item_new")?,
+                gtk_menu_shell_append: load_sym(handle, c"gtk_menu_shell_append")?,
+                gtk_menu_popup_at_pointer: load_sym(handle, c"gtk_menu_popup_at_pointer"),
+                gtk_status_icon_new_from_icon_name: load_sym(
+                    handle,
+                    c"gtk_status_icon_new_from_icon_name",
+                ),
+                gtk_status_icon_new_from_file: load_sym(handle, c"gtk_status_icon_new_from_file"),
+                gtk_status_icon_set_tooltip_text: load_sym(
+                    handle,
+                    c"gtk_status_icon_set_tooltip_text",
+                ),
+                gtk_status_icon_set_visible: load_sym(handle, c"gtk_status_icon_set_visible"),
             })
         };
 
@@ -206,6 +291,61 @@ impl Drop for GtkLib {
     }
 }
 
+struct AppIndicatorLib {
+    handle: *mut c_void,
+    new: AppIndicatorNewFn,
+    set_icon_theme_path: Option<AppIndicatorSetIconThemePathFn>,
+    set_status: AppIndicatorSetStatusFn,
+    set_title: AppIndicatorSetTitleFn,
+    set_menu: AppIndicatorSetMenuFn,
+}
+
+impl AppIndicatorLib {
+    fn load() -> Option<Self> {
+        let mut handle = core::ptr::null_mut();
+        for name in LIBAPPINDICATOR_CANDIDATES {
+            // SAFETY: `name` is a static NUL-terminated C string.
+            let h = unsafe { dlopen(name.as_ptr(), RTLD_LAZY) };
+            if !h.is_null() {
+                handle = h;
+                break;
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: Symbols match libayatana-appindicator3 / libappindicator3 C ABI.
+        let loaded = unsafe {
+            Some(Self {
+                handle,
+                new: load_sym(handle, c"app_indicator_new")?,
+                set_icon_theme_path: load_sym(handle, c"app_indicator_set_icon_theme_path"),
+                set_status: load_sym(handle, c"app_indicator_set_status")?,
+                set_title: load_sym(handle, c"app_indicator_set_title")?,
+                set_menu: load_sym(handle, c"app_indicator_set_menu")?,
+            })
+        };
+        if loaded.is_none() {
+            // SAFETY: `handle` was returned non-null by `dlopen`.
+            unsafe {
+                let _ = dlclose(handle);
+            }
+        }
+        loaded
+    }
+}
+
+impl Drop for AppIndicatorLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `gtk_main()` has returned before `AppIndicatorLib` drops.
+            unsafe {
+                let _ = dlclose(self.handle);
+            }
+        }
+    }
+}
+
 /// # Safety
 /// Caller must guarantee `T` matches the exact C ABI signature of `symbol`.
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, symbol: &CStr) -> Option<T> {
@@ -216,6 +356,79 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, symbol: &CStr) -> Option<T> {
     }
     // SAFETY: POSIX guarantees function pointers convert through `void*`.
     Some(unsafe { core::mem::transmute_copy(&ptr) })
+}
+
+struct UiPidGuard;
+
+impl UiPidGuard {
+    fn acquire() -> Option<Self> {
+        if let Some(pid) = read_pid_file(Path::new(UI_PID_PATH)) {
+            // SAFETY: `kill(pid, 0)` tests if an existing Control Window is already open.
+            if unsafe { kill(pid, 0) } == 0 {
+                return None;
+            }
+        }
+        let mut buf = StackBuf::<16>::new();
+        let _ = buf.push_u32(std::process::id());
+        let _ = buf.push_byte(b'\n');
+        let _ = fs::write(UI_PID_PATH, buf.as_bytes());
+        Some(Self)
+    }
+}
+
+impl Drop for UiPidGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(UI_PID_PATH);
+    }
+}
+
+fn read_pid_file(path: &Path) -> Option<c_int> {
+    let bytes = fs::read(path).ok()?;
+    let trimmed = core::str::from_utf8(&bytes).ok()?.trim_ascii();
+    let pid_u32 = parse_u32_ascii(trimmed.as_bytes())?;
+    let pid = c_int::try_from(pid_u32).ok()?;
+    if pid > 1 { Some(pid) } else { None }
+}
+
+fn has_linux_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// Installs the embedded `wallslides.svg` into `~/.local/share/icons/hicolor/scalable/apps/`
+/// so Linux trays, taskbars, and `.desktop` entries resolve the custom icon natively.
+fn ensure_linux_icon_installed() -> Option<(PathBuf, PathBuf)> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    let apps_dir = data_home
+        .join("icons")
+        .join("hicolor")
+        .join("scalable")
+        .join("apps");
+    let icon_path = apps_dir.join("wallslides.svg");
+    if !icon_path.exists() {
+        let _ = fs::create_dir_all(&apps_dir);
+        let _ = fs::write(&icon_path, APP_ICON_SVG);
+    }
+    if icon_path.exists() {
+        Some((apps_dir, icon_path))
+    } else {
+        None
+    }
+}
+
+fn path_to_c_buf(path: &Path) -> Option<StackBuf<512>> {
+    let s = path.to_str()?;
+    let mut buf = StackBuf::<512>::new();
+    buf.push_str(s).ok()?;
+    buf.push_nul().ok()?;
+    Some(buf)
 }
 
 struct GtkUiCtx {
@@ -234,7 +447,14 @@ struct GtkUiCtx {
 }
 
 /// Opens the native GTK3 Control Window (~420x340) via `dlopen("libgtk-3.so.0")`.
+///
+/// Minimizing or closing `[X]` hides to the System Tray (ensuring `--daemon` is running)
+/// and exits this short-lived UI process to free 100% of Control Window RAM.
 pub fn run_control_window(form: FormState) -> bool {
+    let Some(_pid_guard) = UiPidGuard::acquire() else {
+        // Control Window is already open.
+        return true;
+    };
     let Some(gtk) = GtkLib::load() else {
         return false;
     };
@@ -242,9 +462,10 @@ pub fn run_control_window(form: FormState) -> bool {
     let mut argc: c_int = 0;
     let mut argv: *mut *mut c_char = core::ptr::null_mut();
 
-    // SAFETY: `gtk_init` accepts `&mut 0, &mut null`.
-    unsafe {
-        (gtk.gtk_init)(&mut argc, &mut argv);
+    // SAFETY: `gtk_init_check` safely returns 0 if no display is reachable.
+    let init_ok = unsafe { (gtk.gtk_init_check)(&mut argc, &mut argv) };
+    if init_ok == 0 {
+        return false;
     }
 
     // SAFETY: All widget pointers are created and owned on the GTK main thread.
@@ -254,6 +475,17 @@ pub fn run_control_window(form: FormState) -> bool {
         (gtk.gtk_window_set_default_size)(window, 420, 320);
         (gtk.gtk_window_set_resizable)(window, 0);
         (gtk.gtk_container_set_border_width)(window, 14);
+        if let (Some(set_icon), Some((_, icon_path))) = (
+            gtk.gtk_window_set_icon_from_file,
+            ensure_linux_icon_installed(),
+        ) && let Some(c_path) = path_to_c_buf(&icon_path)
+        {
+            let _ = set_icon(
+                window,
+                c_path.as_bytes().as_ptr().cast::<c_char>(),
+                core::ptr::null_mut(),
+            );
+        }
 
         let grid = (gtk.gtk_grid_new)();
         (gtk.gtk_grid_set_row_spacing)(grid, 10);
@@ -369,7 +601,27 @@ pub fn run_control_window(form: FormState) -> bool {
         });
 
         let ctx_ptr = (&mut *ctx as *mut GtkUiCtx).cast::<c_void>();
-        connect_signal(&ctx.gtk, window, c"destroy", on_destroy as *const c_void, ctx_ptr);
+        connect_signal(
+            &ctx.gtk,
+            window,
+            c"delete-event",
+            on_delete_event as *const c_void,
+            ctx_ptr,
+        );
+        connect_signal(
+            &ctx.gtk,
+            window,
+            c"window-state-event",
+            on_window_state_event as *const c_void,
+            ctx_ptr,
+        );
+        connect_signal(
+            &ctx.gtk,
+            window,
+            c"destroy",
+            on_destroy as *const c_void,
+            ctx_ptr,
+        );
         connect_signal(
             &ctx.gtk,
             cb_mode,
@@ -405,6 +657,156 @@ pub fn run_control_window(form: FormState) -> bool {
     }
 
     true
+}
+
+struct LinuxTrayCtx {
+    gtk: GtkLib,
+    _indicator_lib: Option<AppIndicatorLib>,
+    menu: *mut c_void,
+}
+
+/// Spawns the Linux System Tray thread for `--daemon` when a graphical display is present.
+///
+/// Uses `libayatana-appindicator3.so.1` / `libappindicator3.so.1` (Wayland/GNOME/KDE/XFCE)
+/// with fallback to `GtkStatusIcon` (`libgtk-3.so.0`), and silently skips on headless sessions.
+pub fn spawn_linux_tray_thread() {
+    if !has_linux_display() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(run_linux_tray_loop);
+}
+
+fn run_linux_tray_loop() {
+    let Some(gtk) = GtkLib::load() else {
+        return;
+    };
+
+    let mut argc: c_int = 0;
+    let mut argv: *mut *mut c_char = core::ptr::null_mut();
+    // SAFETY: `gtk_init_check` returns 0 without aborting if display is unavailable.
+    if unsafe { (gtk.gtk_init_check)(&mut argc, &mut argv) } == 0 {
+        return;
+    }
+
+    // SAFETY: Menu and tray widgets live on this dedicated GTK tray thread.
+    unsafe {
+        let menu = (gtk.gtk_menu_new)();
+        let item_next = (gtk.gtk_menu_item_new_with_label)(c"Next Wallpaper".as_ptr());
+        let item_settings = (gtk.gtk_menu_item_new_with_label)(c"Settings".as_ptr());
+        let item_sep = (gtk.gtk_separator_menu_item_new)();
+        let item_exit = (gtk.gtk_menu_item_new_with_label)(c"Exit".as_ptr());
+
+        (gtk.gtk_menu_shell_append)(menu, item_next);
+        (gtk.gtk_menu_shell_append)(menu, item_settings);
+        (gtk.gtk_menu_shell_append)(menu, item_sep);
+        (gtk.gtk_menu_shell_append)(menu, item_exit);
+        (gtk.gtk_widget_show_all)(menu);
+
+        let installed_icon = ensure_linux_icon_installed();
+        let indicator_lib = AppIndicatorLib::load();
+        let mut tray_attached = false;
+
+        if let Some(ref ind) = indicator_lib {
+            let icon_name = if installed_icon.is_some() {
+                c"wallslides"
+            } else {
+                c"preferences-desktop-wallpaper"
+            };
+            let obj = (ind.new)(
+                c"wallslides".as_ptr(),
+                icon_name.as_ptr(),
+                APP_INDICATOR_CATEGORY_APPLICATION_STATUS,
+            );
+            if !obj.is_null() {
+                if let (Some(set_theme_path), Some((apps_dir, _))) =
+                    (ind.set_icon_theme_path, &installed_icon)
+                    && let Some(c_dir) = path_to_c_buf(apps_dir)
+                {
+                    set_theme_path(obj, c_dir.as_bytes().as_ptr().cast::<c_char>());
+                }
+                (ind.set_title)(obj, c"WallSlides".as_ptr());
+                (ind.set_menu)(obj, menu);
+                (ind.set_status)(obj, APP_INDICATOR_STATUS_ACTIVE);
+                tray_attached = true;
+            }
+        }
+
+        let mut ctx = Box::new(LinuxTrayCtx {
+            gtk,
+            _indicator_lib: indicator_lib,
+            menu,
+        });
+        let ctx_ptr = (&mut *ctx as *mut LinuxTrayCtx).cast::<c_void>();
+
+        if !tray_attached {
+            if let (Some(set_tip), Some(set_vis)) = (
+                ctx.gtk.gtk_status_icon_set_tooltip_text,
+                ctx.gtk.gtk_status_icon_set_visible,
+            ) {
+                let mut status_icon = core::ptr::null_mut();
+                if let (Some(from_file), Some((_, icon_path))) =
+                    (ctx.gtk.gtk_status_icon_new_from_file, &installed_icon)
+                    && let Some(c_path) = path_to_c_buf(icon_path)
+                {
+                    status_icon = from_file(c_path.as_bytes().as_ptr().cast::<c_char>());
+                }
+                if status_icon.is_null()
+                    && let Some(from_name) = ctx.gtk.gtk_status_icon_new_from_icon_name
+                {
+                    status_icon = from_name(c"preferences-desktop-wallpaper".as_ptr());
+                }
+                if !status_icon.is_null() {
+                    set_tip(status_icon, c"WallSlides".as_ptr());
+                    set_vis(status_icon, 1);
+                    connect_signal(
+                        &ctx.gtk,
+                        status_icon,
+                        c"activate",
+                        on_tray_settings as *const c_void,
+                        ctx_ptr,
+                    );
+                    connect_signal(
+                        &ctx.gtk,
+                        status_icon,
+                        c"popup-menu",
+                        on_tray_popup as *const c_void,
+                        ctx_ptr,
+                    );
+                    tray_attached = true;
+                }
+            }
+        }
+
+        if !tray_attached {
+            return;
+        }
+
+        connect_signal(
+            &ctx.gtk,
+            item_next,
+            c"activate",
+            on_tray_next as *const c_void,
+            ctx_ptr,
+        );
+        connect_signal(
+            &ctx.gtk,
+            item_settings,
+            c"activate",
+            on_tray_settings as *const c_void,
+            ctx_ptr,
+        );
+        connect_signal(
+            &ctx.gtk,
+            item_exit,
+            c"activate",
+            on_tray_exit as *const c_void,
+            ctx_ptr,
+        );
+
+        (ctx.gtk.gtk_main)();
+    }
 }
 
 unsafe fn attach_label(gtk: &GtkLib, grid: *mut c_void, text: &CStr, row: c_int) {
@@ -512,6 +914,37 @@ fn read_gtk_controls(ctx: &mut GtkUiCtx) {
     }
 }
 
+unsafe extern "C" fn on_delete_event(
+    _widget: *mut c_void,
+    _event: *mut c_void,
+    _user_data: *mut c_void,
+) -> c_int {
+    // Closing [X] ensures daemon + System Tray stay active, then allows window destroy.
+    ensure_daemon_running();
+    0
+}
+
+unsafe extern "C" fn on_window_state_event(
+    _widget: *mut c_void,
+    event: *const GdkEventWindowState,
+    user_data: *mut c_void,
+) -> c_int {
+    if event.is_null() || user_data.is_null() {
+        return 0;
+    }
+    // SAFETY: GTK passes a valid `GdkEventWindowState` pointer for `window-state-event`.
+    let state = unsafe { (*event).new_window_state };
+    if (state & GDK_WINDOW_STATE_ICONIFIED) != 0 {
+        // Minimizing hides the Control Window to the System Tray and releases GUI RAM.
+        ensure_daemon_running();
+        let ctx = unsafe { &*user_data.cast::<GtkUiCtx>() };
+        unsafe {
+            (ctx.gtk.gtk_widget_destroy)(ctx.window);
+        }
+    }
+    0
+}
+
 unsafe extern "C" fn on_destroy(_widget: *mut c_void, user_data: *mut c_void) {
     if !user_data.is_null() {
         let ctx = unsafe { &*user_data.cast::<GtkUiCtx>() };
@@ -568,3 +1001,43 @@ unsafe extern "C" fn on_save_clicked(_widget: *mut c_void, user_data: *mut c_voi
     }
 }
 
+unsafe extern "C" fn on_tray_next(_widget: *mut c_void, _user_data: *mut c_void) {
+    let _ = signal_next();
+}
+
+unsafe extern "C" fn on_tray_settings(_widget: *mut c_void, _user_data: *mut c_void) {
+    spawn_self_ui();
+}
+
+unsafe extern "C" fn on_tray_popup(
+    _icon: *mut c_void,
+    _button: c_uint,
+    _activate_time: c_uint,
+    user_data: *mut c_void,
+) {
+    if user_data.is_null() {
+        return;
+    }
+    let ctx = unsafe { &*user_data.cast::<LinuxTrayCtx>() };
+    if let Some(popup) = ctx.gtk.gtk_menu_popup_at_pointer {
+        unsafe {
+            popup(ctx.menu, core::ptr::null());
+        }
+    }
+}
+
+unsafe extern "C" fn on_tray_exit(_widget: *mut c_void, user_data: *mut c_void) {
+    if let Some(ui_pid) = read_pid_file(Path::new(UI_PID_PATH)) {
+        // SAFETY: Terminates any open Control Window cleanly on Tray -> Exit.
+        unsafe {
+            let _ = kill(ui_pid, SIGTERM);
+        }
+    }
+    let _ = signal_quit();
+    if !user_data.is_null() {
+        let ctx = unsafe { &*user_data.cast::<LinuxTrayCtx>() };
+        unsafe {
+            (ctx.gtk.gtk_main_quit)();
+        }
+    }
+}
